@@ -10,8 +10,9 @@
 | 必带档（关键词） | `codemem_recall.py` 标准库部分：IDF 粗筛 + 质量闸门 + trace，缺语义依赖时自动降级 | Python 3.10+ |
 | 语义档（可选） | `semantic_recall`：读 `~/.codemem/rag/vectors.npz` + bge-small-zh ONNX 模型 | numpy、onnxruntime、tokenizers + 向量索引（`CODEMEM_SEMANTIC=0` 可关） |
 
-向量索引的生成工具（`recall_embed.py`）待抽取；在它落地前语义档需要
-`codemem_rag.py --embed`（作者本地侧车脚本，不在此仓）生成 `vectors.npz`。
+向量索引由本目录 `recall_embed.py` 全量生成（ONNX 版，无 torch）：
+先把 Release 的 `codemem-bge-model.zip` 解压到 `~/.codemem/onnx/bge-small-zh-v1.5/`，
+`pip install numpy onnxruntime tokenizers` 后跑 `python recall_embed.py`。
 没有它时自动只跑关键词档，不报错。
 
 ## 宿主矩阵
@@ -60,8 +61,8 @@
 ## 自检
 
 ```sh
-python codemem_recall.py --selftest           # 关键词通道（基线 12/15）
-python codemem_recall.py --selftest-semantic  # 语义通道（基线 11/11，缺索引时失败关闭）
+python codemem_recall.py --selftest           # 关键词通道（基线 13/15，kFP 不计）
+python codemem_recall.py --selftest-semantic  # 语义通道（基线 14/14，缺索引时失败关闭）
 echo '{"prompt":"codemem 中文检索"}' | python codemem_recall.py --host=plain
 ```
 
