@@ -14,6 +14,10 @@
 先把 Release 的 `codemem-bge-model.zip` 解压到 `~/.codemem/onnx/bge-small-zh-v1.5/`，
 `pip install numpy onnxruntime tokenizers` 后跑 `python recall_embed.py`。
 没有它时自动只跑关键词档，不报错。
+分块（100 字符、句界优先）与取代标记剥离规则须与作者侧 `codemem_rag.py` 逐字一致——
+后者用锚定整行的 `^\[已被 #\d+ 取代\][^\n]*\n?`，不是任意位置的子串；两边改一侧须同步另一侧，
+否则条目 chunk 数会漂移（2026-12-15 实测 17 条各多 1 chunk）。
+本机存在 `codemem_rag.py` 时用 `python recall_embed.py --check-parity` 校验正则与全库分块逐条一致（缺失脚本自动 SKIP）。
 
 时间感知边界（2026-12-15 论证后定）：渲染块标注的是条目**入库日期**
 （`ingested=`，UTC 转本地），不是事件发生时间——批量导入时两者可差数月，
