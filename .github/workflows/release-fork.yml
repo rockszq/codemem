@@ -1,0 +1,88 @@
+# Fork release workflow (dual-track distribution).
+#
+# Divergence from upstream release.yml (kunickiaj/codemem): upstream publishes
+# npm packages (codemem, @codemem/*) owned by the upstream maintainer — a fork
+# cannot and should not do that. This workflow only builds the core dist and
+# the contrib recall-hook bundle and attaches them to a GitHub Release, so
+# other machines can install the patched build without a build toolchain.
+#
+# Trigger: fork tags like v0.51.0-rockszq.1 (see README "install" section).
+
+name: Release (fork distribution)
+
+on:
+  push:
+    tags:
+      - "v*-rockszq.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and upload artifacts only; do not create a release"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build dist + hook assets
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v5
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @codemem/core
+        run: pnpm --filter @codemem/core build
+
+      - name: Package assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
+          (cd packages/core/dist && zip -qr "$GITHUB_WORKSPACE/codemem-core-dist-${TAG}.zip" .)
+          (cd contrib/recall-hook && zip -qr "$GITHUB_WORKSPACE/codemem-recall-hook.zip" .)
+          ls -lh codemem-core-dist-"${TAG}".zip codemem-recall-hook.zip
+
+      - name: Upload artifacts (dry run)
+        if: inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            codemem-core-dist-*.zip
+            codemem-recall-hook.zip
+
+      - name: Create or update GitHub Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets (--clobber)"
+          else
+            gh release create "$TAG" \
+              --title "codemem $TAG" \
+              --generate-notes
+          fi
+          gh release upload "$TAG" \
+            "codemem-core-dist-${TAG}.zip" \
+            codemem-recall-hook.zip \
+            --clobber
