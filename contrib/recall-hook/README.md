@@ -1,0 +1,70 @@
+# codemem recall hook（contrib）
+
+被动召回层：每轮提问时从本地 `~/.codemem/mem.sqlite` 粗筛相关记忆并注入上下文。
+不属于上游核心（不在 `packages/` 内），是 fork 的本地使用层；官方 MCP 工具面不变。
+
+## 分档
+
+| 档 | 内容 | 依赖 |
+|---|---|---|
+| 必带档（关键词） | `codemem_recall.py` 标准库部分：IDF 粗筛 + 质量闸门 + trace，缺语义依赖时自动降级 | Python 3.10+ |
+| 语义档（可选） | `semantic_recall`：读 `~/.codemem/rag/vectors.npz` + bge-small-zh ONNX 模型 | numpy、onnxruntime、tokenizers + 向量索引（`CODEMEM_SEMANTIC=0` 可关） |
+
+向量索引的生成工具（`recall_embed.py`）待抽取；在它落地前语义档需要
+`codemem_rag.py --embed`（作者本地侧车脚本，不在此仓）生成 `vectors.npz`。
+没有它时自动只跑关键词档，不报错。
+
+## 宿主矩阵
+
+| 宿主 | MCP | 被动召回 |
+|---|---|---|
+| WorkBuddy | `mcp.json` → 全局 codemem | 原生 `UserPromptSubmit` hook（`--host=workbuddy` 默认双形状输出） |
+| OpenCode | `opencode.jsonc` 的 `mcp.codemem` | 本目录 `opencode-plugin/`（`ctx.session.hook("context")`，spawn `--host=plain`） |
+| Codex | `config.toml` 的 `mcp_servers.codemem` | `--host=codex` 输出档已实现，**未经真机验证**；注册法见下，未验证通过前按 MCP-only 使用 |
+| QODER / DSH | 各自 MCP 配置 → 同一全局 dist | 无 hook 注册面：仅 MCP 显式检索（软 Hook：任务开始先 `memory_search`） |
+
+## 安装
+
+前置：全局已装 codemem（上游 `npm i -g codemem` + 本 fork 的 core dist 补丁），
+且 `~/.codemem/mem.sqlite` 已有记忆条目。
+
+### WorkBuddy（原生 hook）
+
+把 `codemem_recall.py` 放到任意路径（建议 `~/.codebuddy/hooks/`），在
+`~/.workbuddy/settings.json` 的 `hooks.UserPromptSubmit` 注册：
+
+```json
+{
+  "hooks": [
+    { "type": "command",
+      "command": "\"<python.exe>\" \"<path>/codemem_recall.py\"",
+      "timeout": 15, "statusMessage": "Recalling codemem" }
+  ]
+}
+```
+
+注意同仓的 `~/.codebuddy/settings.json` 不会被加载，必须注册在 `.workbuddy` 下。
+
+### OpenCode（插件）
+
+把 `opencode-plugin/index.js` 放到 `~/.config/opencode/plugins/codemem-recall-lite/index.js`，
+并把 `codemem_recall.py` 放到 `~/.codebuddy/hooks/codemem_recall.py`（插件默认按此探测）。
+解释器/脚本路径可用环境变量覆盖：`CODEMEM_PYTHON`、`CODEMEM_RECALL_HOOK`。
+
+### Codex（未验证）
+
+其 hook 输出契约与 Claude 系同形（`hookSpecificOutput.additionalContext`），脚本支持
+`--host=codex`。注册命令为 `python codemem_recall.py --host=codex`。
+真机验证前请按 MCP-only 预期使用；验证结果回填本节。
+
+## 自检
+
+```sh
+python codemem_recall.py --selftest           # 关键词通道（基线 12/15）
+python codemem_recall.py --selftest-semantic  # 语义通道（基线 11/11，缺索引时失败关闭）
+echo '{"prompt":"codemem 中文检索"}' | python codemem_recall.py --host=plain
+```
+
+`--selftest` 读 `~/.codemem/hook_regression.json`（结论须有载体，已复核的误报写在
+该文件 `known_false_positive` 字段，不计失败）。trace 写 `~/.codemem/hook-trace.jsonl`
+（含 `plen` 列，排查宿主没送 prompt 时先看它）。
