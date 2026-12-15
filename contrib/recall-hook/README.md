@@ -15,6 +15,13 @@
 `pip install numpy onnxruntime tokenizers` 后跑 `python recall_embed.py`。
 没有它时自动只跑关键词档，不报错。
 
+时间感知边界（2026-12-15 论证后定）：渲染块标注的是条目**入库日期**
+（`ingested=`，UTC 转本地），不是事件发生时间——批量导入时两者可差数月，
+不要据此断言「这件事最近才发生」。时间词条件加权（最近/上周→新条目加权）
+已论证否决并延期：本库时间型问法实测已全对（见回归集时间型守卫 case）、
+语义通道不吃该加权会造成通道间不一致、且无真实时间型语料可验证。
+需要重议时先补带负对照的时间型回归 case 再谈。
+
 ## 宿主矩阵
 
 | 宿主 | MCP | 被动召回 |
@@ -29,18 +36,26 @@
 前置：全局已装 codemem（上游 `npm i -g codemem` + 本 fork 的 core dist 补丁），
 且 `~/.codemem/mem.sqlite` 已有记忆条目。
 
+Windows 一键版：`powershell -File install.ps1`（只拷文件 + 打印片段 + 探针，
+不自动修改任何宿主配置；`-DryRun` 先看计划，`-TargetHome` 可指向隔离目录测试）。
+
 ### WorkBuddy（原生 hook）
 
 把 `codemem_recall.py` 放到任意路径（建议 `~/.codebuddy/hooks/`），在
-`~/.workbuddy/settings.json` 的 `hooks.UserPromptSubmit` 注册：
+`~/.workbuddy/settings.json` 的 `hooks.UserPromptSubmit` 下追加一项
+（注意是嵌套的 `UserPromptSubmit[].hooks[]`，不是顶层 hooks 数组）：
 
 ```json
 {
-  "hooks": [
-    { "type": "command",
-      "command": "\"<python.exe>\" \"<path>/codemem_recall.py\"",
-      "timeout": 15, "statusMessage": "Recalling codemem" }
-  ]
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [
+          { "type": "command",
+            "command": "\"<python.exe>\" \"<path>/codemem_recall.py\"",
+            "timeout": 15, "statusMessage": "Recalling codemem" }
+      ]}
+    ]
+  }
 }
 ```
 
@@ -61,7 +76,7 @@
 ## 自检
 
 ```sh
-python codemem_recall.py --selftest           # 关键词通道（基线 13/15，kFP 不计）
+python codemem_recall.py --selftest           # 关键词通道（基线 16/18，kFP 不计）
 python codemem_recall.py --selftest-semantic  # 语义通道（基线 14/14，缺索引时失败关闭）
 echo '{"prompt":"codemem 中文检索"}' | python codemem_recall.py --host=plain
 ```
