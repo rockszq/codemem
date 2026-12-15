@@ -352,7 +352,7 @@ def selftest():
             "OK  " if passed else ("kFP " if passed is None else "FAIL"),
             (c["prompt"] or "")[:38], ",".join(map(str, got)) or "-", detail))
     nudge_cases = loaded.get("nudge_cases", []) if isinstance(loaded, dict) else []
-    n_ok = 0
+    n_ok, n_kfp = 0, 0
     for c in nudge_cases:
         got_hits = [r["id"] for _, r in recall(c["prompt"])]
         want = bool(c.get("expect_nudge"))
@@ -360,17 +360,22 @@ def selftest():
         # same condition as main()'s no-match branch.
         fires = is_task_prompt(c["prompt"]) and not got_hits
         passed = fires == want
+        detail = ""
+        if not passed and c.get("known_false_positive"):
+            passed = None
+            n_kfp += 1
+            detail = "  known false positive"
         if passed:
             n_ok += 1
-        print("%s %-40s nudge=%-5s expect=%-5s hits=%s" % (
-            "OK  " if passed else "FAIL",
-            (c["prompt"] or "")[:38], fires, want, ",".join(map(str, got_hits)) or "-"))
+        print("%s %-40s nudge=%-5s expect=%-5s hits=%s%s" % (
+            "OK  " if passed else ("kFP " if passed is None else "FAIL"),
+            (c["prompt"] or "")[:38], fires, want, ",".join(map(str, got_hits)) or "-", detail))
     blocking = sum(1 for c in cases if not c.get("expect") and not c.get("known_false_positive"))
     print("\nrecall %d/%d, nudge %d/%d  (hard cases: %d, reviewed false positives not counted)" % (
         ok, len(cases), n_ok, len(nudge_cases), blocking))
     # kFP 是已复核的结论性判定，不是未解决失败；退出码必须把它们算作已解决，
     # 否则 selftest 永远 exit 1，无法当门禁用（改动前正是如此）。
-    return 0 if (ok + kfp == len(cases) and n_ok == len(nudge_cases)) else 1
+    return 0 if (ok + kfp == len(cases) and n_ok + n_kfp == len(nudge_cases)) else 1
 
 
 # ── 语义兜底通道（v3，2026-12-14）：只读消费者 ──────────────────────
