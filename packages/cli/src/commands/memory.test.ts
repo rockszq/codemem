@@ -22,6 +22,7 @@ import {
 	summarizeBenchmarkReasoningReport,
 	summarizeExtractionBenchmarkAttempts,
 	summarizeExtractionBenchmarkReporting,
+	updateMemoryCommand,
 } from "./memory.js";
 
 vi.mock("../../../core/src/embeddings.js", async () => {
@@ -72,6 +73,7 @@ describe("memory command aliases", () => {
 			"show",
 			"remember",
 			"forget",
+			"update",
 			"context",
 			"pack",
 			"distill",
@@ -84,6 +86,7 @@ describe("memory command aliases", () => {
 	it("exports top-level compatibility aliases", () => {
 		expect(showMemoryCommand.name()).toBe("show");
 		expect(forgetMemoryCommand.name()).toBe("forget");
+		expect(updateMemoryCommand.name()).toBe("update");
 		expect(rememberMemoryCommand.name()).toBe("remember");
 	});
 

@@ -199,6 +199,7 @@ export const toolOutputSchemas = {
 	}),
 	memory_remember: z.object({ id: z.number().int() }),
 	memory_forget: z.object({ status: z.literal("ok") }),
+	memory_update: z.object({ id: z.number().int(), rev: z.number().int() }),
 	memory_distill_candidates: z.object({
 		version: z.literal(1),
 		candidates: z.array(
@@ -285,6 +286,13 @@ export const toolAnnotations = {
 		readOnlyHint: false,
 		destructiveHint: true,
 		idempotentHint: true,
+		openWorldHint: false,
+	},
+	// Each update bumps rev, so repeating it is not idempotent.
+	memory_update: {
+		readOnlyHint: false,
+		destructiveHint: true,
+		idempotentHint: false,
 		openWorldHint: false,
 	},
 	memory_distill_candidates: externalReadAnnotations,

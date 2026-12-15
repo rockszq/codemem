@@ -2634,3 +2634,108 @@ it("retrieves moved memories only under the new session project", () => {
 		expect(store.search("relocationneedle", 10, { project }).map((x) => x.id)).toEqual(ids);
 	}
 });
+
+describe("updateMemory (top-level)", () => {
+	let tmpDir: string;
+	let store: MemoryStore;
+	let prevCodememConfig: string | undefined;
+
+	beforeEach(() => {
+		prevCodememConfig = process.env.CODEMEM_CONFIG;
+		tmpDir = mkdtempSync(join(tmpdir(), "codemem-store-update-"));
+		process.env.CODEMEM_CONFIG = join(tmpDir, "config.json");
+		store = new MemoryStore(join(tmpDir, "test.sqlite"), { keysDir: join(tmpDir, "keys") });
+	});
+
+	afterEach(() => {
+		store?.close();
+		if (prevCodememConfig === undefined) delete process.env.CODEMEM_CONFIG;
+		else process.env.CODEMEM_CONFIG = prevCodememConfig;
+		rmSync(tmpDir, { recursive: true, force: true });
+	});
+
+	it("updates body text and bumps rev", () => {
+		const sessionId = insertTestSession(store.db);
+		const memId = store.remember(sessionId, "discovery", "Title", "Original body");
+		const original = store.get(memId);
+
+		const updated = store.updateMemory(memId, { bodyText: "Revised body" });
+
+		expect(updated.body_text).toBe("Revised body");
+		expect(updated.rev).toBe((original?.rev as number) + 1);
+	});
+
+	it("sets and deletes allowlisted metadata keys; null deletes", () => {
+		const sessionId = insertTestSession(store.db);
+		const memId = store.remember(sessionId, "discovery", "Title", "Body");
+
+		const marked = store.updateMemory(memId, {
+			metadataPatch: { superseded_by: 42, superseded_at: "2026-12-15T00:00:00Z" },
+		});
+		expect(marked.metadata_json.superseded_by).toBe(42);
+		expect(marked.metadata_json.superseded_at).toBe("2026-12-15T00:00:00Z");
+
+		const cleared = store.updateMemory(memId, {
+			metadataPatch: { superseded_by: null, superseded_at: null },
+		});
+		expect(cleared.metadata_json.superseded_by).toBeUndefined();
+		expect(cleared.metadata_json.superseded_at).toBeUndefined();
+	});
+
+	it("rejects non-allowlisted metadata keys", () => {
+		const sessionId = insertTestSession(store.db);
+		const memId = store.remember(sessionId, "discovery", "Title", "Body");
+
+		expect(() =>
+			store.updateMemory(memId, { metadataPatch: { actor_id: "someone-else" } }),
+		).toThrow(/unsupported metadata key: actor_id/);
+	});
+
+	it("rejects empty patch and blank body", () => {
+		const sessionId = insertTestSession(store.db);
+		const memId = store.remember(sessionId, "discovery", "Title", "Body");
+
+		expect(() => store.updateMemory(memId, {})).toThrow(/nothing to update/);
+		expect(() => store.updateMemory(memId, { bodyText: "   " })).toThrow(
+			/bodyText must be a non-empty string/,
+		);
+	});
+
+	it("enforces expectedRev optimistic concurrency", () => {
+		const sessionId = insertTestSession(store.db);
+		const memId = store.remember(sessionId, "discovery", "Title", "Body");
+		const original = store.get(memId);
+
+		expect(() => store.updateMemory(memId, { bodyText: "Newer" }, { expectedRev: 999 })).toThrow(
+			/revision conflict/,
+		);
+		const updated = store.updateMemory(
+			memId,
+			{ bodyText: "Newer" },
+			{ expectedRev: original?.rev as number },
+		);
+		expect(updated.rev).toBe((original?.rev as number) + 1);
+	});
+
+	it("throws for inactive and foreign-owned memories", () => {
+		const sessionId = insertTestSession(store.db);
+		const memId = store.remember(sessionId, "discovery", "Title", "Body");
+		store.forget(memId);
+		expect(() => store.updateMemory(memId, { bodyText: "Revive" })).toThrow(/memory not found/);
+
+		store.db
+			.prepare(
+				`INSERT INTO memory_items(session_id, kind, title, body_text, confidence,
+				tags_text, active, created_at, updated_at, metadata_json,
+				origin_device_id, rev, scope_id)
+				VALUES (?, 'discovery', 'Foreign', 'Body', 0.5, '', 1, ?, ?, '{}', 'other-device', 1, 'local-default')`,
+			)
+			.run(sessionId, new Date().toISOString(), new Date().toISOString());
+		const foreignId = Number(
+			(store.db.prepare("SELECT last_insert_rowid() as id").get() as { id: number }).id,
+		);
+		expect(() => store.updateMemory(foreignId, { bodyText: "Hijack" })).toThrow(
+			/not owned by this device/,
+		);
+	});
+});

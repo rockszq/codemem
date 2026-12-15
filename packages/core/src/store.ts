@@ -2027,6 +2027,179 @@ export class MemoryStore {
 			.immediate();
 	}
 
+	// updateMemory
+
+	/** Metadata keys a user update may set: governance markers only. System
+	 * mirror columns (actor/visibility/workspace/scope/...) and derived columns
+	 * (subtitle/narrative/facts/concepts/files_*) are excluded on purpose —
+	 * patching only their metadata_json mirror would desync them from the
+	 * columns that read paths and sync payloads actually use. */
+	private static readonly UPDATABLE_METADATA_KEYS: ReadonlySet<string> = new Set([
+		"superseded_by",
+		"superseded_at",
+	]);
+
+	/** Validate an update patch before any scan or write. */
+	private assertValidUpdatePatch(patch: {
+		bodyText?: string;
+		metadataPatch?: Record<string, unknown>;
+	}): void {
+		const metaPatch = patch.metadataPatch ?? {};
+		if (patch.bodyText === undefined && Object.keys(metaPatch).length === 0) {
+			throw new Error("nothing to update: provide bodyText or metadataPatch");
+		}
+		MemoryStore.assertValidUpdateBody(patch.bodyText);
+		MemoryStore.assertValidMetadataPatch(metaPatch);
+	}
+
+	private static assertValidUpdateBody(bodyText: string | undefined): void {
+		if (bodyText === undefined) return;
+		if (typeof bodyText !== "string" || bodyText.trim().length === 0) {
+			throw new Error("bodyText must be a non-empty string");
+		}
+		if (bodyText.length > 1_000_000) {
+			throw new Error("bodyText exceeds 1000000 characters");
+		}
+	}
+
+	private static assertValidMetadataPatch(metaPatch: Record<string, unknown>): void {
+		const metaKeys = Object.keys(metaPatch);
+		for (const key of metaKeys) {
+			if (!MemoryStore.UPDATABLE_METADATA_KEYS.has(key)) {
+				throw new Error(`unsupported metadata key: ${key} (allowed: superseded_by, superseded_at)`);
+			}
+		}
+		if (metaKeys.includes("superseded_by")) {
+			const v = metaPatch.superseded_by;
+			if (v !== null && (typeof v !== "number" || !Number.isInteger(v) || v <= 0)) {
+				throw new Error("superseded_by must be a positive integer or null");
+			}
+		}
+		if (
+			metaKeys.includes("superseded_at") &&
+			metaPatch.superseded_at !== null &&
+			typeof metaPatch.superseded_at !== "string"
+		) {
+			throw new Error("superseded_at must be a string or null");
+		}
+		if (metaKeys.length > 0 && JSON.stringify(metaPatch).length > 65_536) {
+			throw new Error("metadataPatch exceeds 65536 bytes");
+		}
+	}
+
+	/** Load an active, locally owned row for mutation, or throw. */
+	private loadOwnedActiveMemory(memoryId: number): MemoryItem {
+		const row = this.d
+			.select()
+			.from(schema.memoryItems)
+			.where(and(eq(schema.memoryItems.id, memoryId), eq(schema.memoryItems.active, 1)))
+			.get() as MemoryItem | undefined;
+		if (!row) throw new Error("memory not found");
+		if (!this.memoryOwnedBySelf(row)) throw new Error("memory not owned by this device");
+		this.assertSharedMutationAllowed(row.visibility);
+		return row;
+	}
+
+	/** Secret-scan patch values; redacted forms are what get stored. */
+	private scanUpdatePatch(patch: { bodyText?: string; metadataPatch?: Record<string, unknown> }): {
+		bodyScan: ReturnType<SecretScanner["scan"]> | null;
+		safeMetaPatch: Record<string, unknown>;
+		metaDetections: ScanDetection[];
+	} {
+		const bodyScan = patch.bodyText !== undefined ? this.scanner.scan(patch.bodyText) : null;
+		const metaPatch = patch.metadataPatch ?? {};
+		if (Object.keys(metaPatch).length === 0) {
+			return { bodyScan, safeMetaPatch: {}, metaDetections: [] };
+		}
+		const scan = this.scanner.redactValue(metaPatch);
+		return {
+			bodyScan,
+			safeMetaPatch: scan.value as Record<string, unknown>,
+			metaDetections: [...scan.detections],
+		};
+	}
+
+	/** Read eligibility alone cannot authorize a user content change. */
+	updateMemoryForUser(
+		memoryId: number,
+		patch: { bodyText?: string; metadataPatch?: Record<string, unknown> },
+		options: { expectedRev?: number } = {},
+	): MemoryItemResponse {
+		return this.db
+			.transaction(() => {
+				if (!this.getForMutation(memoryId)) throw new Error("memory not found");
+				ensureMemoryScopeId(this.db, memoryId);
+				return this.updateMemory(memoryId, patch, options);
+			})
+			.immediate();
+	}
+
+	/**
+	 * Update body text and/or governed metadata keys of an active, locally
+	 * owned memory. `metadataPatch` accepts only the allowlisted governance
+	 * keys; a null value deletes that key. Writes are secret-scanned first
+	 * (the originals never reach disk, same rule as remember), the revision
+	 * bump and replication op happen in the same transaction — if the op
+	 * cannot be recorded the whole update rolls back, because peers that
+	 * already acked the previous revision would otherwise never learn of
+	 * this change and the stores would silently diverge.
+	 * Throws on invalid patch, not found, not owned by this device, shared
+	 * mutation while sync needs attention, or expectedRev conflict.
+	 */
+	updateMemory(
+		memoryId: number,
+		patch: { bodyText?: string; metadataPatch?: Record<string, unknown> },
+		options: { expectedRev?: number } = {},
+	): MemoryItemResponse {
+		this.assertValidUpdatePatch(patch);
+		const { bodyScan, safeMetaPatch, metaDetections } = this.scanUpdatePatch(patch);
+
+		return this.db
+			.transaction(() => {
+				const row = this.loadOwnedActiveMemory(memoryId);
+
+				const currentRev = row.rev ?? 0;
+				if (options.expectedRev !== undefined && options.expectedRev !== currentRev) {
+					throw new Error(
+						`revision conflict: expected rev ${options.expectedRev}, current rev ${currentRev}`,
+					);
+				}
+
+				const meta = fromJson(row.metadata_json);
+				for (const [key, value] of Object.entries(safeMetaPatch)) {
+					if (value === null) delete meta[key];
+					else meta[key] = value;
+				}
+				meta.clock_device_id = this.deviceId;
+
+				const now = nowIso();
+				const rev = currentRev + 1;
+				this.d
+					.update(schema.memoryItems)
+					.set({
+						...(bodyScan ? { body_text: bodyScan.redacted } : {}),
+						metadata_json: toJson(meta),
+						updated_at: now,
+						rev,
+					})
+					.where(eq(schema.memoryItems.id, memoryId))
+					.run();
+
+				recordReplicationOp(this.db, { memoryId, opType: "upsert", deviceId: this.deviceId });
+				queueVectorBackfill(this.db, { upsertMemoryIds: [memoryId], deleteMemoryIds: [] });
+
+				if (bodyScan) this.logSecretRedactions(memoryId, "body", bodyScan.detections);
+				if (metaDetections.length > 0) {
+					this.logSecretRedactions(memoryId, "metadata", metaDetections);
+				}
+
+				const updated = this.get(memoryId);
+				if (!updated) throw new Error("memory not found after update");
+				return updated;
+			})
+			.immediate();
+	}
+
 	// reassignMemoryScope
 
 	/**

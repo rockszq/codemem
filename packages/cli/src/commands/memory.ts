@@ -2,6 +2,7 @@
  * Memory operations and diagnostic command factories.
  */
 
+import { readFileSync } from "node:fs";
 import * as p from "@clack/prompts";
 import {
 	ContextOnlyReplayError,
@@ -174,6 +175,87 @@ function forgetMemoryAction(idStr: string, opts: DbOpts & JsonOpts): void {
 	}
 }
 
+interface UpdateMemoryOptions extends DbOpts, JsonOpts {
+	body?: string;
+	bodyFile?: string;
+	metadataFile?: string;
+	expectedRev?: string;
+}
+
+function failUpdate(opts: JsonOpts, code: string, message: string): void {
+	if (opts.json) {
+		emitJsonError(code, message);
+	} else {
+		p.log.error(message);
+	}
+	process.exitCode = 1;
+}
+
+function resolveUpdateBody(opts: UpdateMemoryOptions): string | undefined {
+	if (opts.bodyFile) return readFileSync(opts.bodyFile, "utf-8");
+	if (opts.body !== undefined) return opts.body;
+	if (!process.stdin.isTTY) return readFileSync(0, "utf-8");
+	return undefined;
+}
+
+function resolveUpdateMetadataPatch(
+	opts: UpdateMemoryOptions,
+): Record<string, unknown> | undefined {
+	if (!opts.metadataFile) return undefined;
+	const parsed: unknown = JSON.parse(readFileSync(opts.metadataFile, "utf-8"));
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		throw new Error("metadata file must contain a JSON object");
+	}
+	return parsed as Record<string, unknown>;
+}
+
+function parseExpectedRevOption(value: string | undefined): number | undefined {
+	if (value === undefined) return undefined;
+	if (!/^(0|[1-9]\d*)$/u.test(value)) {
+		throw new Error(`Invalid expected revision: ${value}`);
+	}
+	return Number(value);
+}
+
+function updateMemoryAction(idStr: string, opts: UpdateMemoryOptions): void {
+	const memoryId = parseStrictPositiveId(idStr);
+	if (memoryId === null) {
+		failUpdate(opts, "invalid_id", `Invalid memory ID: ${idStr}`);
+		return;
+	}
+
+	let bodyText: string | undefined;
+	let metadataPatch: Record<string, unknown> | undefined;
+	let expectedRev: number | undefined;
+	try {
+		bodyText = resolveUpdateBody(opts);
+		metadataPatch = resolveUpdateMetadataPatch(opts);
+		expectedRev = parseExpectedRevOption(opts.expectedRev);
+	} catch (err) {
+		failUpdate(opts, "update_failed", err instanceof Error ? err.message : String(err));
+		return;
+	}
+
+	const store = new MemoryStore(resolveDbPath(resolveDbOpt(opts)));
+	try {
+		const updated = store.updateMemoryForUser(
+			memoryId,
+			{ bodyText, metadataPatch },
+			{ expectedRev },
+		);
+		if (opts.json) {
+			console.log(JSON.stringify({ id: updated.id, rev: updated.rev }));
+		} else {
+			p.log.success(`Memory ${updated.id} updated (rev ${updated.rev})`);
+		}
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		failUpdate(opts, message.includes("not found") ? "not_found" : "update_failed", message);
+	} finally {
+		store.close();
+	}
+}
+
 interface RememberMemoryOptions extends DbOpts, JsonOpts {
 	kind: string;
 	title: string;
@@ -272,6 +354,23 @@ function createForgetMemoryCommand(): Command {
 	addDbOption(cmd);
 	addJsonOption(cmd);
 	cmd.action(forgetMemoryAction);
+	return cmd;
+}
+
+function createUpdateMemoryCommand(): Command {
+	const cmd = new Command("update")
+		.configureHelp(helpStyle)
+		.description(
+			"Update a memory body and/or governed metadata keys (superseded_by, superseded_at; null deletes a key). Body from --body, --body-file, or stdin.",
+		)
+		.argument("<id>", "memory ID")
+		.option("--body <text>", "new body text")
+		.option("--body-file <path>", "read new body text from file")
+		.option("--metadata-file <path>", "JSON object file with metadata patch")
+		.option("--expected-rev <n>", "only apply if current revision matches");
+	addDbOption(cmd);
+	addJsonOption(cmd);
+	cmd.action(updateMemoryAction);
 	return cmd;
 }
 
@@ -2210,6 +2309,7 @@ function createMemoryRelinkPlanCommand(): Command {
 
 export const showMemoryCommand = createShowMemoryCommand();
 export const forgetMemoryCommand = createForgetMemoryCommand();
+export const updateMemoryCommand = createUpdateMemoryCommand();
 export const rememberMemoryCommand = createRememberMemoryCommand();
 
 export function createMemoryCommand(): Command {
@@ -2223,6 +2323,7 @@ export function createMemoryCommand(): Command {
 		.addCommand(createShowMemoryCommand())
 		.addCommand(createRememberMemoryCommand())
 		.addCommand(createForgetMemoryCommand())
+		.addCommand(createUpdateMemoryCommand())
 		.addCommand(createContextCommand())
 		.addCommand(createPackCommand(), { hidden: true })
 		.addCommand(createDistillCommand())
