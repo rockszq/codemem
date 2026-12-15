@@ -99,7 +99,7 @@ it("serves repeated modern discovery and calls, preserves tool errors, and recov
 		expect(first.result).toEqual(repeated.result);
 		expect(first.result).toMatchObject({ supportedVersions: ["2026-07-28"] });
 		const listed = await fixture.request("tools/list");
-		expect(listed.result?.tools).toHaveLength(15);
+		expect(listed.result?.tools).toHaveLength(16);
 		const sessions = await fixture.request("tools/call", {
 			name: "memory_session_search",
 			arguments: { query: "absent" },

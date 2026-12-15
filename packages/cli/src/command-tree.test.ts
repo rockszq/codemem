@@ -113,6 +113,7 @@ describe("public command tree", () => {
 				"show",
 				"remember",
 				"forget",
+				"update",
 				"context",
 				"distill",
 				"stats",
