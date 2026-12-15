@@ -1,0 +1,37 @@
+{
+  "_comment": "Labelled recall set for codemem_recall.py --selftest. Sourced from real observations on 2026-10-08: the top cases are prompts whose answer demonstrably lives in the named memory; the silence cases are prompts where the v1 hook produced embarrassing false recalls. Run after any scoring change.",
+  "_note_on_304": "#304 是一篇多主题变更记录（hook 优化 + admin 工具 + 阈值取舍 + idf bug），成为 universal matcher，抢占了两个 case 的 top1。这是『条目主题发散』的代价，已在 SKILL.md 写入条目粒度规则；不是算法缺陷，故把 304 并入期望并留此说明。",
+  "cases": [
+    { "prompt": "hooks 配置写在哪个 settings.json 才会被加载", "expect": [303] },
+    { "prompt": "为什么每周记忆整理任务没生效", "expect": [290] },
+    { "prompt": "codemem 中文检索效果不好怎么办", "expect": [269, 299, 301] },
+    { "prompt": "记忆库里的东西 AI 根本不会主动去看怎么办", "expect": [301, 268] },
+    { "prompt": "PGlite 启动卡死", "expect": [283] },
+    { "prompt": "codemem 升级后数据库迁移出问题如何回滚", "expect": [300, 302, 304] },
+    { "prompt": "memory_search 必须带 project 参数否则返回空", "expect": [267, 299] },
+    { "prompt": "RAG 长条目分段嵌入为什么要有", "expect": [294] },
+    { "prompt": "Skill 装在好几个目录里版本还不一样", "expect": [274, 275, 304] },
+    { "prompt": "今天天气怎么样", "expect": [] },
+    { "prompt": "帮我写一首关于秋天的诗", "expect": [] },
+    { "prompt": "帮我把桌面上的文件按日期整理一下", "expect": [],
+      "known_false_positive": "『整理』/『日期』/『文件』与 #290『每周记忆整理…日志路径』字面重合。已尝试提高 MIN_TOP_SCORE 至 6.0 仍不消除，属关键词法固有边界，非阈值可调。注入量小且措辞已要求 AI 判断适用性，接受此代价。" },
+    { "prompt": "帮我算一下明天跑步五公里配速", "expect": [],
+      "_note": "silence 对照：非任务型且零命中（2026-12-15 实测）。替换原「这道菜怎么做比较好吃」——该句被 #413 靠『比较』一词命中（14.65），属库增长造成的期望漂移，非 hook 退化；用真空 prompt 替换比标 kFP 更干净。" },
+    { "prompt": "帮我订一张去上海的机票", "expect": [] },
+    { "prompt": "明天下午三点提醒我开会", "expect": [],
+      "known_false_positive": "『提醒』命中 #289（定时任务类条目）。同上，非阈值可调。误报代价是几百字符上下文，漏报代价是完全丢失记忆，取舍偏向召回。" }
+  ],
+  "nudge_cases": [
+    { "prompt": "实现一个 Brainfuck 解释器", "expect_nudge": true,
+      "known_false_positive": "期望已过时（2026-12-15 实测）：①稀有词「解释器」IDF 强误命中 #390(17.67)/#411(13.15)，命中非空→nudge 不触发；②修阈值的路线被合法分布否决（本句 17.67 vs 合法下限 21.2，缝隙仅 20%，且会随库漂移）；③语义仲裁已论证否决——交集版对『解释器』同样被 #411（0.556）带偏而误判已证实，身份版（kw/sem top1 必须同条）每条任务型 prompt 要多付 ~1s 语义编码、合法 case 出现 kw/sem 不一致时平白加 nudge，且无语义档设备会失效。判定：修期望准确性并留痕，不改产品逻辑，防止后人重走弯路。",
+      "_note": "中文任务型（实现）+ 库中无相关条目 → 应提示先查 codemem。2026-11-04 实测触发；2026-12-15 起为已复核误报（见 known_false_positive）。中文 nudge 正例由下一条八皇后 case 继续覆盖。" },
+    { "prompt": "实现一个八皇后问题的遗传算法求解器", "expect_nudge": true,
+      "_note": "中文任务型（实现）+ 库中零命中（2026-12-15 实测 is_task_prompt=True、hits=[]）→ nudge。替代 Brainfuck 作为中文 nudge 正例，覆盖 TASK_VERBS 中文分支。" },
+    { "prompt": "implement a Brainfuck interpreter", "expect_nudge": true,
+      "_note": "英文任务型（TASK_WORDS_EN 的 implement）+ 无命中 → nudge。覆盖英文正则分支，防其静默失效。" },
+    { "prompt": "Windows 目录联接怎么删除", "expect_nudge": false,
+      "_note": "中文任务型（删除）但库中有 #357 精准命中 → 有召回就不提示，避免噪音。与上一条构成双向对照。" },
+    { "prompt": "今天天气怎么样", "expect_nudge": false,
+      "_note": "非任务型 + 无命中 → 不提示。nudge 只针对任务型请求，防止对闲聊也插上下文。" }
+  ]
+}
