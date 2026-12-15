@@ -750,6 +750,15 @@ model or revision rebuilds vectors in the background;
 semantic retrieval can fall back to keyword results while vectors are repaired.
 Use keyword-only mode if sqlite-vec cannot load.
 
+> **Fork known limitation (rockszq/codemem).** This fork's maintained builds ship
+> with the built-in semantic stack unused (`memory_vectors_v1` stays empty):
+> `memory_search` is keyword-only by upstream design, and `memory_pack`'s semantic
+> evidence segment is therefore empty (pack still works on keyword signals).
+> Semantic recall in this fork is provided by the local sidecar instead — the
+> `contrib/recall-hook` keyword hook plus its ONNX/bge semantic tier
+> (`recall_embed.py` builds the index) — which is outside the MCP/pack
+> contracts above. Revisit only if pack semantic evidence becomes load-bearing.
+
 ## Alternative install methods
 
 <details>
