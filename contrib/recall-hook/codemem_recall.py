@@ -391,6 +391,7 @@ SEM_REL = 0.60         # 相对截断：保留 >= 0.6×top 的候选
 QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
 SEM_TOP = 5
 SEM_MAX_ITEMS = 2
+SEM_MIN_PROMPT_CHARS = 8   # 过短提示无语义上下文：review(6) 实测 0.595/0.575 误召回 #17/#447
 SEM_LAST_STALE = 0     # 最近一次语义调用时 store 落后 DB 的条数（trace 用）
 
 ONNX_DIR = os.path.join(os.path.expanduser("~"), ".codemem", "onnx", "bge-small-zh-v1.5")
@@ -457,6 +458,10 @@ def semantic_recall(prompt):
     global SEM_LAST_STALE
     SEM_LAST_STALE = 0
     if os.environ.get("CODEMEM_SEMANTIC", "1") == "0":
+        return None
+    # 短提示没有足够语义上下文：与其注入无关正文（review 实测 #17/#447），不如
+    # 交回主流程走 no-match/nudge。关键词通道不设门槛，精确词仍可命中。
+    if len((prompt or "").strip()) < SEM_MIN_PROMPT_CHARS:
         return None
     try:
         import numpy as np
