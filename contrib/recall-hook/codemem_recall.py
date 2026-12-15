@@ -67,6 +67,7 @@ MAX_TERMS = 8                # only the top-N most discriminative terms score
 SINGLE_TITLE_MIN = 8.0       # a lone term must be rare AND in the title to count
 LENGTH_NORM = 0.6            # BM25-style: fraction of length penalty applied
 RETRIEVE_CHARS = 800         # match against title + opening of body, not the whole thing
+SUPERSEDED_FACTOR = 0.7       # 已取代条目关键词分数乘数（结构化取代镜像，见 _superseded_id_set）
 SELFTEST_FILE = os.path.join(os.path.expanduser("~"), ".codemem", "hook_regression.json")
 
 # Task-shaped prompts that recall nothing get a nudge to search before acting.
@@ -172,6 +173,47 @@ def extract_terms(prompt):
 def is_task_prompt(prompt):
     p = prompt or ""
     return any(v in p for v in TASK_VERBS) or bool(TASK_WORDS_EN.search(p))
+
+
+# ── 结构化取代（与 codemem 本体 7a407e39 政策对齐：降权不排除）──
+# 主信号 metadata_json.superseded_by 非空；兜底正文首行锚定标记。
+# 不用 codemem_common 的 loose 全文正则：它会误伤正文「讨论取代机制」的条目
+# （如后继 #367 正文提到旧条目被取代）；锚定首行版与 rag 的剥离正则同源。
+_SUPERSEDED_IDS = None
+_SUPERSEDED_MARKER_RE = re.compile(r"^\[已被 #\d+ 取代\]")
+
+
+def _superseded_id_set():
+    """已取代条目 id 集（进程内备忘；hook 每进程只服务一轮 prompt）。"""
+    global _SUPERSEDED_IDS
+    if _SUPERSEDED_IDS is not None:
+        return _SUPERSEDED_IDS
+    ids = set()
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % DB.replace("\\", "/"), uri=True)
+        try:
+            rows = con.execute(
+                "SELECT id, body_text, metadata_json FROM memory_items "
+                "WHERE deleted_at IS NULL AND active = 1").fetchall()
+        finally:
+            con.close()
+        for rid, body, mj in rows:
+            sup = False
+            if mj:
+                try:
+                    meta = json.loads(mj)
+                    sup = isinstance(meta, dict) and meta.get("superseded_by") is not None
+                except Exception:
+                    sup = False
+            if not sup and body:
+                first_line = body.split("\n", 1)[0]
+                sup = bool(_SUPERSEDED_MARKER_RE.search(first_line))
+            if sup:
+                ids.add(rid)
+    except Exception:
+        ids = set()
+    _SUPERSEDED_IDS = ids
+    return ids
 
 
 def load_items(con):
@@ -292,6 +334,10 @@ def score_items(rows, terms, weights):
         raw = raw / norm if norm > 0 else raw
         raw *= KIND_PRIOR.get(r["kind"] or "", 1.0)
         raw *= recency_factor(r["created_at"])
+        # 结构化取代降权（镜像本体政策：降权不排除；乘性对齐本评分尺度与
+        # recency_factor 先例）。0.7 的校准与守卫见 hook_regression.json。
+        if r["id"] in _superseded_id_set():
+            raw *= SUPERSEDED_FACTOR
         scored.append((raw, r))
 
     if not scored:
@@ -320,7 +366,10 @@ def render(scored):
     out, total = [], 0
     for score, r in scored:
         section = best_section(r["body_text"]) or ""
-        block = "#%s [%s] %s\n%s" % (r["id"], r["kind"], r["title"], section)
+        # best_section 可能丢弃正文首行标记（实测 14/74 条），标题后缀是强档
+        # 里对模型可靠的取代信号；弱档标题行同理。
+        sup_suffix = " (superseded)" if r["id"] in _superseded_id_set() else ""
+        block = "#%s [%s] %s%s\n%s" % (r["id"], r["kind"], r["title"], sup_suffix, section)
         if r["project"]:
             block += "\nproject=%s" % r["project"]
         ingested = _row_ingested(r)
@@ -367,6 +416,11 @@ def selftest():
             passed, detail = (not got), "expect silence"
         else:
             passed, detail = any(i in expect for i in got), "expect any of %s" % expect
+        # Optional rank guard (default off): the named ids must not be top-1.
+        # expect is any-of and cannot express "superseded must yield" — see the
+        # not_first cases in hook_regression.json.
+        if c.get("not_first") and got and got[0] in c["not_first"]:
+            passed, detail = False, "not_first violated by #%s" % got[0]
         # Reviewed verdicts live in the file, not in someone's memory — same idea
         # as dedup_reviewed.json. Reported honestly, but not counted as a failure.
         if not passed and c.get("known_false_positive"):
@@ -424,6 +478,7 @@ QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
 SEM_TOP = 5
 SEM_MAX_ITEMS = 2
 SEM_MIN_PROMPT_CHARS = 8   # 过短提示无语义上下文：review(6) 实测 0.595/0.575 误召回 #17/#447
+SEM_SUPERSEDED_PENALTY = 0.08  # 已取代条目语义分加性惩罚（filter-first 后重排；校准见 semantic_regression.json not_first case）
 SEM_LAST_STALE = 0     # 最近一次语义调用时 store 落后 DB 的条数（trace 用）
 
 ONNX_DIR = os.path.join(os.path.expanduser("~"), ".codemem", "onnx", "bge-small-zh-v1.5")
@@ -536,10 +591,20 @@ def semantic_recall(prompt):
         top = ranked[0][1] if ranked else 0.0
         if top < SEM_MIN_ABS:
             return None
-        keep = [eid for eid, s in ranked[:SEM_TOP]
-                if s >= max(SEM_MIN_ABS, top * SEM_REL)][:SEM_MAX_ITEMS]
-        if not keep:
+        # 取代降权为加性且在原始分过滤之后（filter-first）重排：乘性会把下限
+        # 命中（实测 0.573）压穿 SEM_MIN_ABS 变成事实排除；filter-first 保证
+        # 「无竞争时仍注入」。0.08 校准于 not_first 守卫 case 的实测分差。
+        _sup = _superseded_id_set()
+        _pool = [eid for eid, s in ranked[:SEM_TOP]
+                 if s >= max(SEM_MIN_ABS, top * SEM_REL)]
+        if not _pool:
             return None
+        keep = sorted(
+            _pool,
+            key=lambda e: -(pooled[e] - (SEM_SUPERSEDED_PENALTY if int(e) in _sup else 0.0)),
+        )[:SEM_MAX_ITEMS]
+        pooled = {e: pooled[e] - (SEM_SUPERSEDED_PENALTY if int(e) in _sup else 0.0)
+                  for e in keep}
 
         con = sqlite3.connect("file:%s?mode=ro" % DB.replace("\\", "/"), uri=True)
         con.row_factory = sqlite3.Row
@@ -576,6 +641,10 @@ def selftest_semantic():
         got = semantic_recall(c["prompt"]) or []
         hit = bool(got)
         passed = hit == bool(c.get("expect_hit"))
+        # Optional rank guard (default off): superseded ids must not be top-1,
+        # but expect_hit must stay true — demotion must never become exclusion.
+        if c.get("not_first") and got and got[0][1]["id"] in c["not_first"]:
+            passed = False
         ok += 1 if passed else 0
         print("%-4s %-30s hit=%-5s ids=%s"
               % ("OK" if passed else "FAIL", c["prompt"][:28], hit,
@@ -676,10 +745,16 @@ def main():
             # Weak band. Something scored, but not enough to hand over body text.
             # Report titles only and let the AI decide — this is the case where the
             # user paraphrased instead of using the library's own wording.
-            weak = [("#%s [%s] %s ingested=%s" % (r["id"], r["kind"], r["title"], _row_ingested(r)))
-                    if _row_ingested(r) else
-                    "#%s [%s] %s" % (r["id"], r["kind"], r["title"])
-                    for _, r in scored[:WEAK_MAX_ITEMS]]
+            _sup_ids = _superseded_id_set()
+            weak = []
+            for _, r in scored[:WEAK_MAX_ITEMS]:
+                line = "#%s [%s] %s%s" % (
+                    r["id"], r["kind"], r["title"],
+                    " (superseded)" if r["id"] in _sup_ids else "")
+                _d = _row_ingested(r)
+                if _d:
+                    line += " ingested=%s" % _d
+                weak.append(line)
             trace(hit_ids, elapsed, "weak", plen)
             ctx = (
                 "codemem 关键词粗筛未达高置信门槛。以下仅为弱信号候选（只有标题，未校验内容）：\n"

@@ -80,8 +80,8 @@ Windows 一键版：`powershell -File install.ps1`（只拷文件 + 打印片段
 ## 自检
 
 ```sh
-python codemem_recall.py --selftest           # 关键词通道（基线 16/18，kFP 不计）
-python codemem_recall.py --selftest-semantic  # 语义通道（基线 14/14，缺索引时失败关闭）
+python codemem_recall.py --selftest           # 关键词通道（基线 18/21，kFP 不计）
+python codemem_recall.py --selftest-semantic  # 语义通道（基线 16/16，缺索引时失败关闭）
 echo '{"prompt":"codemem 中文检索"}' | python codemem_recall.py --host=plain
 ```
 
