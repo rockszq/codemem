@@ -1,0 +1,22 @@
+{
+  "_note": "语义通道回归集：expect_hit=true 必须召回，false 必须静默。改 SEM_* 阈值后必跑 --selftest-semantic。",
+  "cases": [
+    {"prompt": "ai 不会主动用记忆库怎么修", "expect_hit": true},
+    {"prompt": "hook 输出格式不对导致注入失效", "expect_hit": true},
+    {"prompt": "把超期日志蒸馏进 detail", "expect_hit": true},
+    {"prompt": "编号锚点能不能重排", "expect_hit": true},
+    {"prompt": "编号锚点能重排吗", "expect_hit": true,
+     "_note": "8 字符边界正例：guard 是 <8，必须放行；防 off-by-one 把阈值改成 <=8"},
+    {"prompt": "MEMORY 预算超了怎么办", "expect_hit": true},
+    {"prompt": "review", "expect_hit": false,
+     "_note": "短提示（6 字符）无语义上下文：2026-12-15 实测曾误召回 #17/#447，加最小长度门槛后须静默并落 nudge"},
+    {"prompt": "重构", "expect_hit": false,
+     "_note": "短中文任务词（2 字符）同理：语义通道静默，交由 nudge 提示先查 codemem"},
+    {"prompt": "今天天气怎么样", "expect_hit": false},
+    {"prompt": "帮我写一首关于秋天的诗", "expect_hit": false},
+    {"prompt": "推荐几家附近的川菜馆", "expect_hit": false},
+    {"prompt": "解释一下量子纠缠", "expect_hit": false},
+    {"prompt": "红烧肉怎么做", "expect_hit": false},
+    {"prompt": "翻译一段英文合同", "expect_hit": false}
+  ]
+}

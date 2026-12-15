@@ -66,5 +66,8 @@ echo '{"prompt":"codemem 中文检索"}' | python codemem_recall.py --host=plain
 ```
 
 `--selftest` 读 `~/.codemem/hook_regression.json`（结论须有载体，已复核的误报写在
-该文件 `known_false_positive` 字段，不计失败）。trace 写 `~/.codemem/hook-trace.jsonl`
+该文件 `known_false_positive` 字段，不计失败）。本目录附带这两份回归集的副本
+（`hook_regression.json`、`semantic_regression.json`）作参考——期望里写死的条目 ID
+绑定作者本机库，别的设备直接跑会出现期望外失败，先拷到 `~/.codemem/` 后按自己库的
+实际命中修订再当门禁。trace 写 `~/.codemem/hook-trace.jsonl`
 （含 `plen` 列，排查宿主没送 prompt 时先看它）。
