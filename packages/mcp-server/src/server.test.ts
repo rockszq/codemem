@@ -29,6 +29,7 @@ describe("createCodememMcpServer", () => {
 			"memory_search_index",
 			"memory_session_search",
 			"memory_timeline",
+			"memory_update",
 		]);
 	});
 });

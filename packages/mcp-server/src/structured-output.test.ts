@@ -28,6 +28,12 @@ const expectedAnnotations = {
 		idempotentHint: true,
 		openWorldHint: false,
 	},
+	memory_update: {
+		readOnlyHint: false,
+		destructiveHint: true,
+		idempotentHint: false,
+		openWorldHint: false,
+	},
 	memory_get: {
 		readOnlyHint: true,
 		openWorldHint: false,
@@ -215,7 +221,7 @@ it("records only the ranked IDs returned by the capped index after widening", as
 });
 
 describe("registered MCP tool declarations", () => {
-	it("publishes an output schema and the audited annotations for all 15 tools", async () => {
+	it("publishes an output schema and the audited annotations for all 16 tools", async () => {
 		// Arrange: the expected map pins read locality and write semantics.
 		const expectedNames = Object.keys(expectedAnnotations).toSorted();
 

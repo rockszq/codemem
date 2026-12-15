@@ -229,7 +229,7 @@ function createRestApp(store: MemoryStore): {
 }
 
 describe("memory_session_search registration", () => {
-	it("is the 15th registered tool alongside the existing memory surface", async () => {
+	it("is registered alongside the existing memory surface", async () => {
 		// Arrange
 		const harness = await createHarness();
 
@@ -237,7 +237,7 @@ describe("memory_session_search registration", () => {
 		const tools = (await harness.client.listTools()).tools;
 
 		// Assert
-		expect(tools).toHaveLength(15);
+		expect(tools).toHaveLength(16);
 		expect(tools.map((tool) => tool.name)).toContain("memory_session_search");
 	});
 });
