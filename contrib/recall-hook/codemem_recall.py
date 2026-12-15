@@ -234,6 +234,30 @@ def recency_factor(created_at):
     return 0.9
 
 
+def _ingest_date(created_at):
+    """入库日期（本地时区 YYYY-MM-DD）；解析失败返回 None。
+
+    注意 created_at 是入库时间而非事件时间（批量导入时两者可差数月），
+    渲染时必须标 ingested= 而非 date=，避免模型当事件时间误用。
+    """
+    if not created_at:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone()
+    return dt.date().isoformat()
+
+
+def _row_ingested(row):
+    try:
+        return _ingest_date(row["created_at"])
+    except Exception:
+        return None
+
+
 def score_items(rows, terms, weights):
     if not terms or not weights:
         return []
@@ -299,6 +323,9 @@ def render(scored):
         block = "#%s [%s] %s\n%s" % (r["id"], r["kind"], r["title"], section)
         if r["project"]:
             block += "\nproject=%s" % r["project"]
+        ingested = _row_ingested(r)
+        if ingested:
+            block += "\ningested=%s" % ingested
         total += len(block)
         if total > MAX_CONTEXT_CHARS:
             break
@@ -370,12 +397,17 @@ def selftest():
         print("%s %-40s nudge=%-5s expect=%-5s hits=%s%s" % (
             "OK  " if passed else ("kFP " if passed is None else "FAIL"),
             (c["prompt"] or "")[:38], fires, want, ",".join(map(str, got_hits)) or "-", detail))
+    # A1 守卫：render 必须带合法 ingested= 日期（入库时间标签，见 _ingest_date）。
+    probe_blocks = render(recall("hooks 配置写在哪个 settings.json 才会被加载"))
+    render_ok = any("ingested=20" in b for b in probe_blocks)
+    print("%s render ingested date %s" % (
+        "OK  " if render_ok else "FAIL", "present" if render_ok else "MISSING"))
     blocking = sum(1 for c in cases if not c.get("expect") and not c.get("known_false_positive"))
     print("\nrecall %d/%d, nudge %d/%d  (hard cases: %d, reviewed false positives not counted)" % (
         ok, len(cases), n_ok, len(nudge_cases), blocking))
     # kFP 是已复核的结论性判定，不是未解决失败；退出码必须把它们算作已解决，
     # 否则 selftest 永远 exit 1，无法当门禁用（改动前正是如此）。
-    return 0 if (ok + kfp == len(cases) and n_ok + n_kfp == len(nudge_cases)) else 1
+    return 0 if (ok + kfp == len(cases) and n_ok + n_kfp == len(nudge_cases) and render_ok) else 1
 
 
 # ── 语义兜底通道（v3，2026-12-14）：只读消费者 ──────────────────────
@@ -644,7 +676,9 @@ def main():
             # Weak band. Something scored, but not enough to hand over body text.
             # Report titles only and let the AI decide — this is the case where the
             # user paraphrased instead of using the library's own wording.
-            weak = ["#%s [%s] %s" % (r["id"], r["kind"], r["title"])
+            weak = [("#%s [%s] %s ingested=%s" % (r["id"], r["kind"], r["title"], _row_ingested(r)))
+                    if _row_ingested(r) else
+                    "#%s [%s] %s" % (r["id"], r["kind"], r["title"])
                     for _, r in scored[:WEAK_MAX_ITEMS]]
             trace(hit_ids, elapsed, "weak", plen)
             ctx = (
