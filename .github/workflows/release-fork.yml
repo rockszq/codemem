@@ -47,8 +47,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build @codemem/core
-        run: pnpm --filter @codemem/core build
+      - name: Build core + MCP server + CLI dists
+        run: |
+          pnpm --filter @codemem/core build
+          pnpm --filter @codemem/mcp build
+          pnpm --filter codemem build
 
       - name: Package assets
         shell: bash
@@ -56,8 +59,10 @@ jobs:
           set -euo pipefail
           TAG="${{ github.ref_name }}"
           (cd packages/core/dist && zip -qr "$GITHUB_WORKSPACE/codemem-core-dist-${TAG}.zip" .)
+          (cd packages/mcp-server/dist && zip -qr "$GITHUB_WORKSPACE/codemem-mcp-dist-${TAG}.zip" .)
+          (cd packages/cli/dist && zip -qr "$GITHUB_WORKSPACE/codemem-cli-dist-${TAG}.zip" .)
           (cd contrib/recall-hook && zip -qr "$GITHUB_WORKSPACE/codemem-recall-hook.zip" .)
-          ls -lh codemem-core-dist-"${TAG}".zip codemem-recall-hook.zip
+          ls -lh codemem-*-dist-"${TAG}".zip codemem-recall-hook.zip
 
       - name: Upload artifacts (dry run)
         if: inputs.dry_run
@@ -65,7 +70,7 @@ jobs:
         with:
           name: release-assets
           path: |
-            codemem-core-dist-*.zip
+            codemem-*-dist-*.zip
             codemem-recall-hook.zip
 
       - name: Create or update GitHub Release
@@ -84,5 +89,7 @@ jobs:
           fi
           gh release upload "$TAG" \
             "codemem-core-dist-${TAG}.zip" \
+            "codemem-mcp-dist-${TAG}.zip" \
+            "codemem-cli-dist-${TAG}.zip" \
             codemem-recall-hook.zip \
             --clobber
