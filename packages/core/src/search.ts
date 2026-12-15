@@ -269,6 +269,14 @@ export function kindBonus(kind: string | null): number {
 	return MEMORY_KIND_BONUS[kind.trim().toLowerCase()] ?? 0.0;
 }
 
+/**
+ * Penalty for entries marked superseded via metadata_json.superseded_by
+ * (set by the local admin tooling; the body-text marker stays for humans).
+ * Sized against baseScore * 1.5 (typically 2–10): demotes, never excludes,
+ * so historical lookups still find the entry when few others match.
+ */
+const SUPERSEDED_PENALTY = 3.0;
+
 function personalFirstEnabled(filters: MemoryFilters | undefined): boolean {
 	if (!filters || filters.personal_first === undefined) return true;
 	const value = filters.personal_first;
@@ -918,6 +926,7 @@ export function scoreResult(
 	const recapPenalty = recapPenaltyForSearch(item, context.preferSummary);
 	const tasklikePenalty =
 		!context.taskLikeQuery && itemLooksTaskLikeForSearch(item) ? NON_TASK_TASKLIKE_PENALTY : 0.0;
+	const supersededPenalty = item.metadata?.superseded_by != null ? SUPERSEDED_PENALTY : 0.0;
 	const baseScore = Number.isFinite(item.score) ? item.score : null;
 	const combinedScore =
 		baseScore == null
@@ -932,7 +941,8 @@ export function scoreResult(
 				personalBiasValue -
 				sharedTrustPenaltyValue -
 				recapPenalty -
-				tasklikePenalty;
+				tasklikePenalty -
+				supersededPenalty;
 
 	return {
 		base_score: baseScore,
@@ -947,6 +957,7 @@ export function scoreResult(
 		shared_trust_penalty: sharedTrustPenaltyValue,
 		recap_penalty: recapPenalty,
 		tasklike_penalty: tasklikePenalty,
+		superseded_penalty: supersededPenalty,
 		text_overlap: 0,
 		tag_overlap: 0,
 	};

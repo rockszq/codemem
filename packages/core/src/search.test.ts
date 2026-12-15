@@ -2260,3 +2260,40 @@ describe("CJK substring fallback", () => {
 		expect(store.search("溢出", 3)).toHaveLength(3);
 	});
 });
+
+describe("superseded entries demotion", () => {
+	let directory: string;
+	let store: MemoryStore;
+
+	beforeEach(() => {
+		directory = mkdtempSync(join(tmpdir(), "codemem-superseded-"));
+		store = new MemoryStore(join(directory, "test.sqlite"), {
+			keysDir: join(directory, "keys"),
+		});
+	});
+
+	afterEach(() => {
+		store.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+
+	it("demotes an entry whose metadata marks it superseded, without excluding it", () => {
+		const fresh = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "内存溢出修复方案",
+			body: "unrelated",
+		});
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "内存溢出处理",
+			body: "unrelated",
+		});
+		store.db
+			.prepare("UPDATE memory_items SET metadata_json = ? WHERE id = ?")
+			.run(JSON.stringify({ superseded_by: fresh, superseded_at: "2026-12-15T00:00:00Z" }), stale);
+
+		const results = store.search("溢出");
+
+		expect(results.map((item) => item.id)).toEqual([fresh, stale]);
+	});
+});
