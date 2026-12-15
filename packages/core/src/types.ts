@@ -108,6 +108,7 @@ export type PackTraceCandidateScores = {
 	shared_trust_penalty: number;
 	recap_penalty: number;
 	tasklike_penalty: number;
+	superseded_penalty?: number;
 	text_overlap: number;
 	tag_overlap: number;
 };
