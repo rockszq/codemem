@@ -10,6 +10,7 @@ import {
 	getMemoryForMcp,
 	readForAnswer,
 	rememberMemoryForMcp,
+	updateMemoryForMcp,
 } from "../memory-access.js";
 import { buildFilters } from "../project-scope.js";
 import { filterSchema, memoryKindSchema } from "../schemas.js";
@@ -37,6 +38,28 @@ const rememberInputSchema = {
 
 const forgetInputSchema = {
 	memory_id: z.number().int().describe("Memory ID to forget"),
+	...filterSchema,
+};
+
+const updateInputSchema = {
+	memory_id: z.number().int().positive().describe("Memory ID to update"),
+	body: z
+		.string()
+		.max(1_000_000)
+		.optional()
+		.describe("New body text (omit to keep the existing body)"),
+	metadata_patch: z
+		.record(z.string(), z.unknown())
+		.optional()
+		.describe(
+			"Allowlisted metadata keys only: superseded_by, superseded_at. A null value deletes the key.",
+		),
+	expected_rev: z
+		.number()
+		.int()
+		.min(0)
+		.optional()
+		.describe("Only apply if the current revision matches (optimistic concurrency)"),
 	...filterSchema,
 };
 
@@ -179,9 +202,44 @@ function registerForgetTool(server: McpServer, context: ToolRegistrationContext)
 	);
 }
 
+function registerUpdateTool(server: McpServer, context: ToolRegistrationContext): void {
+	server.registerTool(
+		"memory_update",
+		{
+			description:
+				"Update a memory's body and/or governed metadata keys (superseded_by, superseded_at) by exact ID. Secret-scanned before writing; bumps the revision. Optional filters must match or the tool returns not_found.",
+			inputSchema: z.object(updateInputSchema),
+			outputSchema: toolOutputSchemas.memory_update,
+			annotations: toolAnnotations.memory_update,
+		},
+		async (args) => {
+			try {
+				const updated = updateMemoryForMcp(
+					context.store,
+					args.memory_id,
+					{ body: args.body, metadataPatch: args.metadata_patch, expectedRev: args.expected_rev },
+					buildFilters(args, null),
+				);
+				if (!updated) {
+					return errorContent("not_found");
+				}
+				try {
+					await context.store.flushPendingVectorWrites();
+				} catch {
+					// The update already committed; embeddings catch up via backfill.
+				}
+				return jsonContent({ id: updated.id, rev: updated.rev });
+			} catch (err) {
+				return errorContent(err instanceof Error ? err.message : String(err));
+			}
+		},
+	);
+}
+
 export function registerItemTools(server: McpServer, context: ToolRegistrationContext): void {
 	registerGetTool(server, context);
 	registerGetObservationsTool(server, context);
 	registerRememberTool(server, context);
 	registerForgetTool(server, context);
+	registerUpdateTool(server, context);
 }

@@ -55,6 +55,27 @@ export function forgetMemoryForMcp(
 	});
 }
 
+export interface UpdateMemoryForMcpInput {
+	body?: string;
+	metadataPatch?: Record<string, unknown>;
+	expectedRev?: number;
+}
+
+export function updateMemoryForMcp(
+	store: MemoryStore,
+	memoryId: number,
+	input: UpdateMemoryForMcpInput,
+	filters?: MemoryFilters,
+): MemoryItemResponse | null {
+	const item = getMemoryForMcp(store, memoryId, filters);
+	if (!item) return null;
+	return store.updateMemoryForUser(
+		memoryId,
+		{ bodyText: input.body, metadataPatch: input.metadataPatch },
+		{ expectedRev: input.expectedRev },
+	);
+}
+
 export interface RememberMemoryForMcpInput {
 	kind: string;
 	title: string;

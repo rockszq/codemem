@@ -79,10 +79,11 @@ describe("memory tool contract parity with the MCP server", () => {
 		await client.close();
 	});
 
-	it("declares exactly the shared tools plus MCP-only Pi session search", () => {
+	it("declares exactly the shared tools plus MCP-only Pi session search and memory_update", () => {
 		expect(MEMORY_TOOL_NAMES).not.toContain("memory_session_search");
+		expect(MEMORY_TOOL_NAMES).not.toContain("memory_update");
 		expect(listed.map((tool) => tool.name).toSorted()).toEqual(
-			[...MEMORY_TOOL_NAMES, "memory_session_search"].toSorted(),
+			[...MEMORY_TOOL_NAMES, "memory_session_search", "memory_update"].toSorted(),
 		);
 	});
 
