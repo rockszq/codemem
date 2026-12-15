@@ -273,6 +273,7 @@ const SCORE_KEY_ORDER = [
 	"shared_trust_penalty",
 	"recap_penalty",
 	"tasklike_penalty",
+	"superseded_penalty",
 	"text_overlap",
 	"tag_overlap",
 	...FUSION_SCORE_KEY_ORDER,
