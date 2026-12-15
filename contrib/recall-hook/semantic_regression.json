@@ -17,6 +17,10 @@
     {"prompt": "推荐几家附近的川菜馆", "expect_hit": false},
     {"prompt": "解释一下量子纠缠", "expect_hit": false},
     {"prompt": "红烧肉怎么做", "expect_hit": false},
-    {"prompt": "翻译一段英文合同", "expect_hit": false}
+    {"prompt": "翻译一段英文合同", "expect_hit": false},
+    {"prompt": "小说生成技能审计发现的问题清单与修复策略", "expect_hit": true, "not_first": [8, 236],
+     "_note": "取代让位守卫（2026-12-15 实测修复前 top1=#8=0.670、次位 #236=0.608，两者均已被 #367 取代）：语义通道加性降权后两者不得居首，但通道仍须命中（expect_hit=true，降权不排除）"},
+    {"prompt": "真相文档系统取代旧管线记忆的现状", "expect_hit": true,
+     "_note": "后继不误伤守卫（2026-12-15 实测 top1=#367=0.710）：标题含「取代旧管线」字样不得触发取代惩罚（判定看条目自身 metadata/首行标记，不看题面与正文讨论）"}
   ]
 }
