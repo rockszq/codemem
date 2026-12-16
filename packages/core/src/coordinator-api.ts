@@ -83,6 +83,10 @@ import {
 	requireCoordinatorLegacyTeamCompletionTeamBinding,
 } from "./coordinator-legacy-team-completion.js";
 import {
+	type ManagedTransferRouteOptions,
+	registerManagedTransferPermissionRoute,
+} from "./coordinator-managed-transfer-permission.js";
+import {
 	CoordinatorMembershipError,
 	SCOPE_MEMBERSHIP_EFFECT_CONFLICT,
 } from "./coordinator-membership-effects.js";
@@ -175,6 +179,8 @@ export interface CreateCoordinatorAppOptions {
 	sourceAttachmentAdmin?: boolean;
 	/** Explicit test construction for attachment admin routes. No deployed constructor sets this. */
 	testSourceAttachmentRecovery?: boolean;
+	/** Explicit opt-in for disposable coordinators. No deployed constructor supplies it. */
+	managedTransfers?: ManagedTransferRouteOptions;
 }
 export type CoordinatorAppBrowserAuthOptions =
 	| {
@@ -410,6 +416,7 @@ function registerCoordinatorRuntimeRoutes(
 			authorizeRequest(store, opts.runtime, opts.requestVerifier, request),
 	});
 	registerCoordinatorDeviceRemovalCommands(app, existingStoreAdmin);
+	registerManagedTransferPermissionRoute(app, existingStoreAdmin, opts.managedTransfers);
 	registerOptionalCoordinatorAuth(app, opts, {
 		...deps,
 		authorizeRequest: (store, request) =>
@@ -509,7 +516,7 @@ async function removedDeviceDenial(
 	}
 }
 
-async function authorizeRequest(
+export async function authorizeRequest(
 	store: CoordinatorStore,
 	runtime: CoordinatorRuntimeDeps,
 	requestVerifier: CoordinatorRequestVerifier,
@@ -599,7 +606,7 @@ async function authorizeRequest(
 	return { ok: true, error: "ok", enrollment };
 }
 
-function authErrorStatus(error: string): 401 | 403 | 409 {
+export function authErrorStatus(error: string): 401 | 403 | 409 {
 	if (error === "device_disabled" || error === "device_revoked" || error === "device_removed")
 		return 403;
 	if (error === "group_archived") return 409;
@@ -651,7 +658,10 @@ async function bootstrapAuthorizationResponse(
 // App factory
 // ---------------------------------------------------------------------------
 
-async function readRequestBytes(c: Context, maxBytes = MAX_BODY_BYTES): Promise<Uint8Array | null> {
+export async function readRequestBytes(
+	c: Context,
+	maxBytes = MAX_BODY_BYTES,
+): Promise<Uint8Array | null> {
 	const contentLength = Number.parseInt(c.req.header("content-length") ?? "", 10);
 	if (Number.isFinite(contentLength) && contentLength > maxBytes) {
 		return null;
@@ -1184,6 +1194,38 @@ function inviteCreateRefusal(error: unknown): { error: string; status: 409 | 503
 	const code = error instanceof Error ? error.message : "";
 	const status = Object.hasOwn(INVITE_CREATE_REFUSALS, code) ? INVITE_CREATE_REFUSALS[code] : null;
 	return status ? { error: code, status } : null;
+}
+
+function adminMembershipErrorResponse(c: Context, action: "grant" | "revoke", error: unknown) {
+	if (error instanceof CoordinatorMembershipError) {
+		const response = adminMembershipErrorDetails(action, error.code);
+		if (response) return c.json({ error: response.reason }, response.status);
+	}
+	const message = error instanceof Error ? error.message : String(error);
+	return c.json({ error: message }, message === SCOPE_MEMBERSHIP_EFFECT_CONFLICT ? 409 : 400);
+}
+
+function adminMembershipErrorDetails(
+	action: "grant" | "revoke",
+	code: CoordinatorMembershipError["code"],
+) {
+	switch (code) {
+		case "scope_membership_managed":
+			return { reason: code, status: 409 } as const;
+		case "scope_membership_authority_unavailable":
+			return { reason: code, status: 503 } as const;
+		case "scope_group_mismatch":
+			return { reason: "scope_not_found", status: 404 } as const;
+	}
+	if (action === "revoke") return null;
+	switch (code) {
+		case "scope_not_found":
+			return { reason: code, status: 404 } as const;
+		case "device_not_enrolled":
+			return { reason: "device_not_enrolled_for_scope_group", status: 404 } as const;
+		case "scope_inactive":
+			return { reason: "scope_not_active", status: 409 } as const;
+	}
 }
 
 export function createCoordinatorApp(
@@ -2065,22 +2107,7 @@ export function createCoordinatorApp(
 			});
 			return c.json({ ok: true, membership }, 201);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			if (
-				error instanceof CoordinatorMembershipError &&
-				(error.code === "scope_not_found" || error.code === "scope_group_mismatch")
-			) {
-				return c.json({ error: "scope_not_found" }, 404);
-			}
-			if (error instanceof CoordinatorMembershipError && error.code === "device_not_enrolled") {
-				return c.json({ error: "device_not_enrolled_for_scope_group" }, 404);
-			}
-			const scopeInactive =
-				error instanceof CoordinatorMembershipError && error.code === "scope_inactive";
-			return c.json(
-				{ error: scopeInactive ? "scope_not_active" : message },
-				message === SCOPE_MEMBERSHIP_EFFECT_CONFLICT || scopeInactive ? 409 : 400,
-			);
+			return adminMembershipErrorResponse(c, "grant", error);
 		} finally {
 			await store.close();
 		}
@@ -2145,11 +2172,7 @@ export function createCoordinatorApp(
 				}),
 			});
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			if (error instanceof CoordinatorMembershipError && error.code === "scope_group_mismatch") {
-				return c.json({ error: "scope_not_found" }, 404);
-			}
-			return c.json({ error: message }, message === SCOPE_MEMBERSHIP_EFFECT_CONFLICT ? 409 : 400);
+			return adminMembershipErrorResponse(c, "revoke", error);
 		} finally {
 			await store.close();
 		}

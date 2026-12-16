@@ -1,4 +1,4 @@
-import type { D1Migration } from "@cloudflare/vitest-pool-workers/config";
+import type { D1Migration } from "@cloudflare/vitest-plugin";
 import type { CloudflareCoordinatorEnv } from "../src/index.js";
 import type { RelayRealm } from "../src/relay-realm.js";
 import type { RelayHealthTestObject } from "./relay-health-do-object.js";
@@ -11,6 +11,13 @@ import type {
 declare module "cloudflare:workers" {
 	interface ProvidedEnv extends CloudflareCoordinatorEnv {
 		TEST_MIGRATIONS: D1Migration[];
+		TEST_FRESH_SCHEMA_QUERIES: string[];
+		TEAM_ROSTER_FRESH_DB: D1Database;
+		TEAM_ROSTER_UPGRADE_DB: D1Database;
+		MANAGED_SCOPE_FRESH_DB: D1Database;
+		MANAGED_SCOPE_UPGRADE_DB: D1Database;
+		MANAGED_DRAIN_FRESH_DB: D1Database;
+		MANAGED_DRAIN_UPGRADE_DB: D1Database;
 		RELAY_QUOTA_TEST: DurableObjectNamespace<RelayQuotaTestObject>;
 		RELAY_REALM_TEST: DurableObjectNamespace<RelayRealmTestObject>;
 		RELAY_REALM_PRODUCTION: DurableObjectNamespace<RelayRealm>;

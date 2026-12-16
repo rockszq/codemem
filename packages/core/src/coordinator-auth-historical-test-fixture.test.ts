@@ -66,7 +66,7 @@ const availableMigrations = readdirSync(
 	new URL("../../cloudflare-coordinator-worker/migrations/", import.meta.url),
 ).filter((name) => name.endsWith(".sql"));
 
-it("classifies every repository migration without replaying auth or excluded owner storage as caller tables", () => {
+it("classifies every repository migration without replaying unrelated storage as caller tables", () => {
 	// Arrange
 	const excludedOwner = [
 		"0030_add_owner_enrollment_attempts.sql",
@@ -89,6 +89,11 @@ it("classifies every repository migration without replaying auth or excluded own
 		...AUTH_ONLY_PREDECESSOR_MIGRATION_NAMES,
 		...excludedOwner,
 		...excludedRelayAdmission,
+		"0061_add_team_rosters.sql",
+		"0062_add_managed_scope_storage.sql",
+		"0063_add_managed_transfer_windows.sql",
+		"0064_add_managed_member_approvals.sql",
+		"0065_add_managed_transfer_drain.sql",
 		...Object.values(COORDINATOR_AUTH_STAGE_MIGRATIONS),
 	];
 	// Act

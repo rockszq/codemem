@@ -52,6 +52,7 @@ import { observerStatusRoutes } from "./routes/observer-status.js";
 import { packTransportRoutes } from "./routes/pack.js";
 import { projectWithdrawalRoutes } from "./routes/project-withdrawal.js";
 import { rawEventsRoutes } from "./routes/raw-events.js";
+import { SPACE_PLACEMENT_PATH, spacePlacementGetHandler } from "./routes/space-placement.js";
 import { statsRoutes } from "./routes/stats.js";
 import {
 	installRecipientAccessChangeGate,
@@ -72,7 +73,11 @@ import {
 import { updateStatusRoutes } from "./routes/update-status.js";
 import { getStore } from "./shared-store.js";
 import { createSyncApp as createPeerSyncApp, type SyncAppOptions } from "./sync-app.js";
-import { type ViewerAuthorityOptions, viewerAuthorityGuard } from "./viewer-authority.js";
+import {
+	type ViewerAuthorityOptions,
+	viewerAuthorityGuard,
+	viewerListenerReach,
+} from "./viewer-authority.js";
 
 export type {
 	AccountContext,
@@ -172,6 +177,8 @@ export { VERSION };
  * Exported for testing — pass a custom store factory to inject test DBs.
  */
 export interface AppOptions extends SyncAppOptions {
+	/** @internal Test preview only. Requires an actual loopback bind and no account surface. */
+	spacePlacementPreview?: boolean;
 	/**
 	 * Trusted listener context for loopback Host validation. Defaults to accountLink's
 	 * callback, which the CLI always supplies with the actual bound port. Without
@@ -245,7 +252,7 @@ function registerThinHostRoutes(
 	app.route("/", packTransportRoutes(storeFactory, { capabilities }));
 }
 
-function registerStaticRoutes(app: Hono): void {
+function registerStaticRoutes(app: Hono, canPreviewSpacePlacement?: () => boolean): void {
 	const staticRoot =
 		process.env.CODEMEM_VIEWER_STATIC_DIR ?? join(import.meta.dirname ?? ".", "../static");
 
@@ -269,12 +276,18 @@ function registerStaticRoutes(app: Hono): void {
 		);
 	}
 	const indexHtml = readFileSync(indexPath, "utf-8");
+	const previewHtml = canPreviewSpacePlacement
+		? indexHtml.replace(
+				"<!-- viewer-internal-capabilities -->",
+				'<meta name="codemem-internal-space-placement" content="enabled">',
+			)
+		: indexHtml;
 	app.get("*", (c) => {
 		if (c.req.path.startsWith("/api/")) {
 			return c.json({ error: "not found" }, 404);
 		}
 		c.header("Cache-Control", "no-store");
-		return c.html(indexHtml);
+		return c.html(canPreviewSpacePlacement?.() ? previewHtml : indexHtml);
 	});
 }
 
@@ -337,6 +350,22 @@ function registerViewerTargetGuards(options: { app: Hono; storeFactory: () => Me
 		return viewerTargetGuard(c, next);
 	});
 	app.use("/api/pi/sessions/search", viewerTargetGuard);
+}
+
+function registerSpacePlacementPreview(
+	app: Hono,
+	storeFactory: () => MemoryStore,
+	opts?: AppOptions,
+): (() => boolean) | undefined {
+	const authority = opts?.viewerAuthority;
+	// Account guards protect the account routes, but grant no authority for this read.
+	if (opts?.spacePlacementPreview !== true || opts.accountLink || !authority) return;
+	// The app is constructed before its socket binds. Check the actual address at request time.
+	const allowed = () =>
+		viewerListenerReach(authority, { requireBoundAddress: true }) === "this_machine";
+	const read = spacePlacementGetHandler(storeFactory);
+	app.get(SPACE_PLACEMENT_PATH, (c, next) => (allowed() ? read(c) : next()));
+	return allowed;
 }
 
 function registerViewerSyncRoutes(
@@ -425,6 +454,7 @@ export function createApp(opts?: AppOptions) {
 	registerRequestGuards(app, opts);
 
 	registerViewerTargetGuards({ app, storeFactory });
+	const canPreviewSpacePlacement = registerSpacePlacementPreview(app, storeFactory, opts);
 
 	// API routes
 	app.route("/", healthRoutes(storeFactory));
@@ -466,7 +496,7 @@ export function createApp(opts?: AppOptions) {
 	);
 	app.route("/", updateStatusRoutes({ getUpdateStatus: opts?.getUpdateStatus }));
 
-	registerStaticRoutes(app);
+	registerStaticRoutes(app, canPreviewSpacePlacement);
 
 	return app;
 }

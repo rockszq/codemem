@@ -40,8 +40,8 @@ catalog:
   limiter: ^3.0.0
   tsx: ^4.23.13
   typescript: ^7.0.2
-  vite: ^8.2.2
-  vitest: ^4.1.11
+  vite: ^8.4.3
+  vitest: ^5.1.2
   zod: 4.6.6
 
 minimumReleaseAgeExclude:

@@ -4,7 +4,13 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { connectCoordinator, initializeBaseSchema } from "./better-sqlite-coordinator-store.js";
-import { readConnectionSchemaState } from "./coordinator-account-connection-schema.js";
+import {
+	ACCOUNT_CONNECTION_SCHEMA_READINESS_SQL,
+	AUTH_V2_SCHEMA_READINESS_SQL,
+	authBaselineReadinessSql,
+	PRIOR_ACCOUNT_CONNECTION_SCHEMA_READINESS_SQL,
+	readConnectionSchemaState,
+} from "./coordinator-account-connection-schema.js";
 import { prepareHistoricalAccountDatabase } from "./coordinator-auth-historical-test-fixture.js";
 import {
 	COORDINATOR_AUTH_STAGE_MIGRATION_SQL,
@@ -13,6 +19,7 @@ import {
 	coordinatorD1BaselineMigrations,
 	readCoordinatorAuthSchemaStage,
 } from "./coordinator-auth-schema-stage.js";
+import { D1_MAX_STATEMENT_BYTES } from "./coordinator-auth-store-test-fixtures.js";
 import {
 	COORDINATOR_D1_BASE_INVENTORY,
 	COORDINATOR_D1_MIGRATION_NAMES,
@@ -22,6 +29,19 @@ import {
 	DEVICE_REMOVAL_MIGRATION_NAME,
 	ENROLLMENT_REMOVAL_MIGRATION_NAME,
 } from "./coordinator-device-removal.js";
+import {
+	MANAGED_MEMBER_APPROVAL_MIGRATION,
+	MANAGED_MEMBER_APPROVAL_SCHEMA,
+} from "./coordinator-managed-member-approval-schema.js";
+import { MANAGED_SCOPE_MIGRATION_NAME } from "./coordinator-managed-scope-schema.js";
+import {
+	MANAGED_TRANSFER_DRAIN_MIGRATION,
+	MANAGED_TRANSFER_DRAIN_SCHEMA_SQL,
+} from "./coordinator-managed-transfer-drain-schema.js";
+import {
+	MANAGED_TRANSFER_WINDOW_MIGRATION,
+	MANAGED_TRANSFER_WINDOW_SCHEMA_SQL,
+} from "./coordinator-managed-transfer-window-schema.js";
 import { nativeBackend } from "./coordinator-owner-enrollment-start-test-fixtures.js";
 import {
 	SOURCE_ATTACHMENT_MIGRATION_NAME,
@@ -29,6 +49,7 @@ import {
 } from "./coordinator-source-attachment-storage.js";
 import { TEAM_GROUP_BINDING_MIGRATION_NAME } from "./coordinator-team-group-bindings.js";
 import { TEAM_MEMBER_REMOVAL_MIGRATION_NAME } from "./coordinator-team-member-removals.js";
+import { TEAM_ROSTER_MIGRATION_NAME } from "./coordinator-team-roster-schema.js";
 
 const migrations = new URL("../../cloudflare-coordinator-worker/migrations/", import.meta.url);
 const numbered = readdirSync(migrations)
@@ -244,7 +265,203 @@ const qualificationObjects = (source: Database.Database) =>
 			name.startsWith("owner_enrollment_qualification_"),
 	);
 
+const runtimeReadiness = {
+	v2: AUTH_V2_SCHEMA_READINESS_SQL,
+	prior_extension: PRIOR_ACCOUNT_CONNECTION_SCHEMA_READINESS_SQL,
+	current: ACCOUNT_CONNECTION_SCHEMA_READINESS_SQL,
+};
+
+describe("compact baseline DDL constants", () => {
+	it.each(["v2", "prior_extension", "current"] as const)(
+		"changes only the right-hand DDL expressions for %s",
+		(stage) => {
+			const db = new Database(":memory:");
+			databases.push(db);
+			const compact = authBaselineReadinessSql(stage);
+			const expectedExpressions = compact.matchAll(/ = (CAST\(X'[0-9a-f]+' AS TEXT\))/gu);
+			const expanded = runtimeReadiness[stage].replace(
+				/ = (rtrim\(replace\([^\n]+?, char\(59\)\))/gu,
+				(_match, original: string) => {
+					const folded = expectedExpressions.next().value?.[1];
+					if (!folded) throw new Error("missing folded DDL expression");
+					const sameBytes = db.prepare(`SELECT hex(${original}) IS hex(${folded})`).pluck();
+					expect(sameBytes.get()).toBe(1);
+					return ` = ${folded}`;
+				},
+			);
+			expect(expanded).not.toBe(runtimeReadiness[stage]);
+			expect(expanded).toBe(compact);
+			expect(expectedExpressions.next().done).toBe(true);
+		},
+	);
+});
+
+function baselineOutcome(db: Database.Database, statement: string) {
+	// Roll back successful inserts before trying the other statement on the same ledger.
+	db.exec("SAVEPOINT baseline_comparison");
+	try {
+		const result = db.prepare(statement).run();
+		return { changes: result.changes, names: names(db) };
+	} catch (error) {
+		if (!(error instanceof Database.SqliteError)) throw error;
+		return { error: error.message, code: error.code, names: names(db) };
+	} finally {
+		db.exec("ROLLBACK TO baseline_comparison; RELEASE baseline_comparison");
+	}
+}
+
+describe("compact baseline ledger parity", () => {
+	it.each([
+		["fresh Worker", fromWorkerSchema],
+		["partial post-stage inventory", () => chainThrough(DEVICE_REMOVAL_MIGRATION_NAME)],
+		[
+			"malformed auth trigger",
+			() => {
+				const db = current();
+				db.exec("DROP TRIGGER coordinator_auth_device_claims_immutable_delete");
+				db.exec(`CREATE TRIGGER coordinator_auth_device_claims_immutable_delete
+				BEFORE DELETE ON coordinator_auth_device_claims
+				BEGIN SELECT RAISE(ABORT, 'auth_device_claim_immutablE'); END`);
+				return db;
+			},
+		],
+		["V2", () => chainThrough(authorityCutover)],
+		["prior extension", () => chainThrough(accountConnections)],
+		["current", current],
+	] as const)("preserves every stage's ledger result on %s", (fixture, makeDb) => {
+		const db = makeDb();
+		db.exec(ledger);
+		for (const stage of ["v2", "prior_extension", "current"] as const) {
+			const compact = coordinatorAuthStageBaselineSql(stage);
+			const original = compact.replace(authBaselineReadinessSql(stage), runtimeReadiness[stage]);
+			expect(original).not.toBe(compact);
+			const outcome = baselineOutcome(db, compact);
+			// The expanded reference runs only on local SQLite and can exceed D1's SQL limit.
+			if (!process.env.CODEMEM_D1_STATEMENT_CAPTURE_DIR)
+				expect(outcome).toEqual(baselineOutcome(db, original));
+			if (stage !== "current") continue;
+			if (fixture === "malformed auth trigger") expect(outcome).toEqual({ changes: 0, names: [] });
+			if (fixture === "partial post-stage inventory") {
+				const installed = numbered.filter((name) => name <= DEVICE_REMOVAL_MIGRATION_NAME);
+				expect(outcome).toEqual({ changes: installed.length, names: installed });
+			}
+		}
+	});
+});
+
+it("records 0062 only when all managed scope definitions match", () => {
+	const throughScope = baselined.filter((name) => name <= MANAGED_SCOPE_MIGRATION_NAME);
+	const db = chainThrough(TEAM_ROSTER_MIGRATION_NAME);
+	db.exec(ledger);
+	const baseline = coordinatorAuthStageBaselineSql("current");
+	db.exec(baseline);
+	expect(names(db)).toEqual(throughScope.filter((name) => name !== MANAGED_SCOPE_MIGRATION_NAME));
+
+	apply(db, MANAGED_SCOPE_MIGRATION_NAME);
+	db.exec("DROP TABLE coordinator_preserved_scope_vetoes");
+	db.exec(baseline);
+	expect(names(db)).not.toContain(MANAGED_SCOPE_MIGRATION_NAME);
+
+	// Keep every column and the foreign keys, but weaken one constraint.
+	db.exec(migrationText(MANAGED_SCOPE_MIGRATION_NAME).replaceAll("BETWEEN 1 AND", "BETWEEN 0 AND"));
+	db.exec(baseline);
+	expect(names(db)).not.toContain(MANAGED_SCOPE_MIGRATION_NAME);
+
+	db.exec("DROP TABLE coordinator_preserved_scope_vetoes");
+	apply(db, MANAGED_SCOPE_MIGRATION_NAME);
+	db.exec(baseline);
+	expect(names(db)).toEqual(throughScope);
+});
+
+it("records 0063 only when the managed scope and transfer window definitions both match", () => {
+	expect(migrationText(MANAGED_TRANSFER_WINDOW_MIGRATION)).toBe(MANAGED_TRANSFER_WINDOW_SCHEMA_SQL);
+	const db = chainThrough(MANAGED_SCOPE_MIGRATION_NAME);
+	db.exec(ledger);
+	const baseline = coordinatorAuthStageBaselineSql("current");
+	apply(db, MANAGED_TRANSFER_WINDOW_MIGRATION);
+	db.exec("DROP TABLE coordinator_preserved_scope_vetoes");
+	db.exec(baseline);
+	expect(names(db)).not.toContain(MANAGED_TRANSFER_WINDOW_MIGRATION);
+
+	apply(db, MANAGED_SCOPE_MIGRATION_NAME);
+	db.exec("DROP TABLE coordinator_managed_transfer_windows");
+	db.exec(migrationText(MANAGED_TRANSFER_WINDOW_MIGRATION).replace("16384", "16385"));
+	db.exec(baseline);
+	expect(names(db)).not.toContain(MANAGED_TRANSFER_WINDOW_MIGRATION);
+
+	db.exec("DROP TABLE coordinator_managed_transfer_windows");
+	apply(db, MANAGED_TRANSFER_WINDOW_MIGRATION);
+	db.exec(baseline);
+	expect(names(db)).toEqual(baselined.filter((name) => name <= MANAGED_TRANSFER_WINDOW_MIGRATION));
+});
+
+it("records 0064 only when the approval table and its managed scope storage match", () => {
+	expect(migrationText(MANAGED_MEMBER_APPROVAL_MIGRATION)).toBe(MANAGED_MEMBER_APPROVAL_SCHEMA);
+	const db = chainThrough(MANAGED_TRANSFER_WINDOW_MIGRATION);
+	db.exec(ledger);
+	const baseline = coordinatorAuthStageBaselineSql("current");
+	db.exec(migrationText(MANAGED_MEMBER_APPROVAL_MIGRATION).replace("8192", "8193"));
+	db.exec(baseline);
+	expect(names(db)).not.toContain(MANAGED_MEMBER_APPROVAL_MIGRATION);
+	db.exec("DROP TABLE coordinator_managed_member_revocation_approvals");
+	apply(db, MANAGED_MEMBER_APPROVAL_MIGRATION);
+	db.exec("DROP TABLE coordinator_preserved_scope_vetoes");
+	db.exec(baseline);
+	expect(names(db)).not.toContain(MANAGED_MEMBER_APPROVAL_MIGRATION);
+	apply(db, MANAGED_SCOPE_MIGRATION_NAME);
+	db.exec(baseline);
+	expect(names(db)).toEqual(baselined.filter((name) => name <= MANAGED_MEMBER_APPROVAL_MIGRATION));
+});
+
+it("records 0065 only when both drain tables and the active permit index match", () => {
+	expect(migrationText(MANAGED_TRANSFER_DRAIN_MIGRATION)).toBe(MANAGED_TRANSFER_DRAIN_SCHEMA_SQL);
+	const db = chainThrough(MANAGED_MEMBER_APPROVAL_MIGRATION);
+	db.exec(ledger);
+	const baseline = coordinatorAuthStageBaselineSql("current");
+	db.exec(baseline);
+	expect(names(db)).not.toContain(MANAGED_TRANSFER_DRAIN_MIGRATION);
+	apply(db, MANAGED_TRANSFER_DRAIN_MIGRATION);
+	db.exec("DROP INDEX coordinator_managed_transfer_active_permits");
+	db.exec(baseline);
+	expect(names(db)).not.toContain(MANAGED_TRANSFER_DRAIN_MIGRATION);
+	db.exec(
+		migrationText(MANAGED_TRANSFER_DRAIN_MIGRATION).replace(
+			"WHERE completed = 0",
+			"WHERE completed = 1",
+		),
+	);
+	db.exec(baseline);
+	expect(names(db)).not.toContain(MANAGED_TRANSFER_DRAIN_MIGRATION);
+	db.exec("DROP INDEX coordinator_managed_transfer_active_permits");
+	apply(db, MANAGED_TRANSFER_DRAIN_MIGRATION);
+	db.exec(`CREATE TRIGGER fixture_drain_trigger BEFORE UPDATE ON coordinator_managed_transfer_permits
+		BEGIN SELECT 1; END`);
+	db.exec(baseline);
+	expect(names(db)).not.toContain(MANAGED_TRANSFER_DRAIN_MIGRATION);
+	db.exec("DROP TRIGGER fixture_drain_trigger");
+	db.exec(baseline);
+	expect(names(db)).toEqual(baselined);
+});
+
 describe("ledger baseline of migrations after the last auth stage", () => {
+	it("records the roster migration only when all three table definitions match", () => {
+		const db = chainThrough(SOURCE_ATTACHMENT_MIGRATION_NAME);
+		db.exec(ledger);
+		const baseline = coordinatorAuthStageBaselineSql("current");
+		db.exec(baseline);
+		expect(names(db)).not.toContain(TEAM_ROSTER_MIGRATION_NAME);
+
+		db.exec("CREATE TABLE coordinator_team_device_choices (team_id TEXT)");
+		apply(db, TEAM_ROSTER_MIGRATION_NAME);
+		db.exec(baseline);
+		expect(names(db)).not.toContain(TEAM_ROSTER_MIGRATION_NAME);
+
+		db.exec("DROP TABLE coordinator_team_device_choices");
+		apply(db, TEAM_ROSTER_MIGRATION_NAME);
+		db.exec(baseline);
+		expect(names(db)).toContain(TEAM_ROSTER_MIGRATION_NAME);
+	});
+
 	it("does not baseline source attachment storage without the immutable assignment guard", () => {
 		const db = chainThrough("0059_add_project_inventory.sql");
 		db.exec(ledger);
@@ -345,6 +562,12 @@ describe("ledger baseline of migrations after the last auth stage", () => {
 });
 
 describe("guarded ledger baseline", () => {
+	it("leaves at least 3,000 bytes in the current D1 baseline statement", () => {
+		const bytes = Buffer.byteLength(coordinatorAuthStageBaselineSql("current"), "utf8");
+
+		expect(bytes).toBeLessThanOrEqual(D1_MAX_STATEMENT_BYTES - 3_000);
+	});
+
 	it("baselines a fresh Worker schema without prerequisite repairs", () => {
 		const db = fromWorkerSchema();
 		expect(qualificationObjects(db)).toEqual(qualificationObjects(current()));

@@ -81,6 +81,12 @@ export function historicalCallerMigrationNames(available: readonly string[]): re
 		...callerMigrationNames,
 		...excludedOwnerMigrationNames,
 		...excludedRelayAdmissionMigrationNames,
+		// Roster and managed scope storage are independent of caller and auth history.
+		"0061_add_team_rosters.sql",
+		"0062_add_managed_scope_storage.sql",
+		"0063_add_managed_transfer_windows.sql",
+		"0064_add_managed_member_approvals.sql",
+		"0065_add_managed_transfer_drain.sql",
 		// Auth stage migrations move a database past the V2 history this fixture builds.
 		...Object.values(COORDINATOR_AUTH_STAGE_MIGRATIONS),
 	];

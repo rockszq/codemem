@@ -2129,3 +2129,104 @@ CREATE TRIGGER IF NOT EXISTS coordinator_source_attachment_assignment_no_update
 CREATE TRIGGER IF NOT EXISTS coordinator_source_attachment_assignment_no_delete
   BEFORE DELETE ON coordinator_source_attachment_assignments
   BEGIN SELECT RAISE(ABORT, 'source_attachment_assignment_immutable'); END;
+
+-- migration 0061_add_team_rosters.sql
+CREATE TABLE IF NOT EXISTS coordinator_teams (
+ team_id TEXT PRIMARY KEY NOT NULL REFERENCES coordinator_team_group_bindings(team_id),
+ revision INTEGER NOT NULL CHECK (revision BETWEEN 0 AND 9007199254740991),
+ device_mode TEXT NOT NULL CHECK (device_mode IN ('person_all_devices', 'reviewed_allowlist')),
+ adopted_by_device_id TEXT NOT NULL,
+ adopted_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS coordinator_team_members (
+ team_id TEXT NOT NULL REFERENCES coordinator_teams(team_id),
+ identity_id TEXT NOT NULL CHECK (length(trim(identity_id)) > 0 AND instr(identity_id, char(0)) = 0),
+ PRIMARY KEY (team_id, identity_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS coordinator_team_device_choices (
+ team_id TEXT NOT NULL REFERENCES coordinator_teams(team_id),
+ device_id TEXT NOT NULL CHECK (length(trim(device_id)) > 0 AND instr(device_id, char(0)) = 0),
+ ownership_binding_id TEXT NOT NULL CHECK (length(trim(ownership_binding_id)) > 0 AND instr(ownership_binding_id, char(0)) = 0),
+ key_fingerprint TEXT NOT NULL CHECK (length(key_fingerprint) = 64
+  AND key_fingerprint NOT GLOB '*[^a-f0-9]*' AND instr(key_fingerprint, char(0)) = 0),
+ decision TEXT NOT NULL CHECK (decision IN ('included', 'excluded')),
+ PRIMARY KEY (team_id, device_id)
+) STRICT;
+
+-- migration 0062_add_managed_scope_storage.sql
+CREATE TABLE IF NOT EXISTS coordinator_managed_scopes (
+ scope_id TEXT PRIMARY KEY NOT NULL REFERENCES coordinator_scopes(scope_id),
+ coordinator_id TEXT NOT NULL CHECK (length(trim(coordinator_id)) > 0 AND instr(coordinator_id, char(0)) = 0),
+ group_id TEXT NOT NULL REFERENCES groups(group_id),
+ revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+ UNIQUE (scope_id, coordinator_id, group_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS coordinator_team_recovery_denials (
+ coordinator_id TEXT NOT NULL CHECK (length(trim(coordinator_id)) > 0 AND instr(coordinator_id, char(0)) = 0),
+ group_id TEXT NOT NULL REFERENCES groups(group_id),
+ team_id TEXT NOT NULL REFERENCES coordinator_team_group_bindings(team_id),
+ device_id TEXT NOT NULL CHECK (length(trim(device_id)) > 0 AND instr(device_id, char(0)) = 0),
+ evidence_digest TEXT NOT NULL CHECK (length(evidence_digest) = 64 AND evidence_digest NOT GLOB '*[^a-f0-9]*' AND instr(evidence_digest, char(0)) = 0),
+ original_key_fingerprint TEXT NOT NULL CHECK (length(original_key_fingerprint) = 64 AND original_key_fingerprint NOT GLOB '*[^a-f0-9]*' AND instr(original_key_fingerprint, char(0)) = 0),
+ PRIMARY KEY (coordinator_id, group_id, team_id, device_id, evidence_digest)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS coordinator_preserved_scope_vetoes (
+ scope_id TEXT NOT NULL,
+ coordinator_id TEXT NOT NULL,
+ group_id TEXT NOT NULL,
+ device_id TEXT NOT NULL,
+ team_id TEXT NOT NULL,
+ evidence_digest TEXT NOT NULL,
+ preserved_at_revision INTEGER NOT NULL CHECK (preserved_at_revision BETWEEN 1 AND 9007199254740991),
+ PRIMARY KEY (scope_id, device_id, team_id, evidence_digest),
+ FOREIGN KEY (scope_id, coordinator_id, group_id)
+  REFERENCES coordinator_managed_scopes(scope_id, coordinator_id, group_id),
+ FOREIGN KEY (coordinator_id, group_id, team_id, device_id, evidence_digest)
+  REFERENCES coordinator_team_recovery_denials(coordinator_id, group_id, team_id, device_id, evidence_digest)
+) STRICT;
+
+-- migration 0063_add_managed_transfer_windows.sql
+CREATE TABLE IF NOT EXISTS coordinator_managed_transfer_windows (
+ scope_id TEXT NOT NULL,
+ coordinator_id TEXT NOT NULL,
+ group_id TEXT NOT NULL,
+ context_digest TEXT NOT NULL CHECK (length(context_digest) = 64 AND context_digest NOT GLOB '*[^a-f0-9]*' AND instr(context_digest, char(0)) = 0),
+ context_json TEXT NOT NULL CHECK (length(CAST(context_json AS BLOB)) BETWEEN 1 AND 16384 AND json_valid(context_json)),
+ decision TEXT NOT NULL CHECK (decision IN ('allow', 'deny')),
+ PRIMARY KEY (scope_id, context_digest),
+ FOREIGN KEY (scope_id, coordinator_id, group_id)
+  REFERENCES coordinator_managed_scopes(scope_id, coordinator_id, group_id)
+) STRICT;
+
+-- migration 0064_add_managed_member_approvals.sql
+CREATE TABLE IF NOT EXISTS coordinator_managed_member_revocation_approvals (
+ review_id TEXT PRIMARY KEY NOT NULL,
+ scope_id TEXT NOT NULL,
+ coordinator_id TEXT NOT NULL,
+ group_id TEXT NOT NULL,
+ review_json TEXT NOT NULL CHECK (length(CAST(review_json AS BLOB)) BETWEEN 1 AND 8192 AND json_valid(review_json)),
+ status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'withdrawn')),
+ FOREIGN KEY (scope_id, coordinator_id, group_id)
+  REFERENCES coordinator_managed_scopes(scope_id, coordinator_id, group_id)
+) STRICT;
+
+-- migration 0065_add_managed_transfer_drain.sql
+CREATE TABLE IF NOT EXISTS coordinator_managed_transfer_drains (
+ scope_id TEXT NOT NULL REFERENCES coordinator_managed_scopes(scope_id),
+ revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+ PRIMARY KEY (scope_id, revision)
+) STRICT;
+CREATE TABLE IF NOT EXISTS coordinator_managed_transfer_permits (
+ permit_id TEXT PRIMARY KEY NOT NULL CHECK (length(permit_id) = 32 AND permit_id NOT GLOB '*[^a-f0-9]*' AND instr(permit_id, char(0)) = 0),
+ scope_id TEXT NOT NULL REFERENCES coordinator_managed_scopes(scope_id),
+ revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+ context_digest TEXT NOT NULL CHECK (length(context_digest) = 64 AND context_digest NOT GLOB '*[^a-f0-9]*' AND instr(context_digest, char(0)) = 0),
+ requester TEXT NOT NULL CHECK (requester IN ('sender', 'receiver')),
+ completed INTEGER NOT NULL DEFAULT 0 CHECK (completed IN (0, 1))
+) STRICT;
+CREATE INDEX IF NOT EXISTS coordinator_managed_transfer_active_permits
+ ON coordinator_managed_transfer_permits (scope_id, revision) WHERE completed = 0;
