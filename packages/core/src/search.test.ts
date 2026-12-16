@@ -13,6 +13,7 @@ import {
 	ownershipFilterContext,
 	recencyScore,
 	rerankResults,
+	scoreResult,
 } from "./search.js";
 import { MemoryStore } from "./store.js";
 import * as syncIdentity from "./sync-identity.js";
@@ -111,6 +112,7 @@ function insertScopedMemory(
 		kind?: string;
 		createdAt?: string;
 		visibility?: string;
+		metadataJson?: string;
 	},
 ): number {
 	const sessionId = input.sessionId ?? insertTestSession(store.db);
@@ -120,7 +122,7 @@ function insertScopedMemory(
 			`INSERT INTO memory_items(
 				session_id, kind, title, body_text, confidence, tags_text, active,
 				created_at, updated_at, metadata_json, rev, visibility, scope_id
-			 ) VALUES (?, ?, ?, ?, 0.5, '', 1, ?, ?, '{}', 1, ?, ?)`,
+			 ) VALUES (?, ?, ?, ?, 0.5, '', 1, ?, ?, ?, 1, ?, ?)`,
 		)
 		.run(
 			sessionId,
@@ -129,10 +131,25 @@ function insertScopedMemory(
 			input.body,
 			timestamp,
 			timestamp,
+			input.metadataJson ?? "{}",
 			input.visibility ?? "shared",
 			input.scopeId,
 		);
 	return Number(info.lastInsertRowid);
+}
+
+/** Insert topic-free rows through the FTS-populating path so term statistics
+ * (df/N) in the index reflect a realistic store size. */
+function insertFillerRows(store: MemoryStore, count: number): void {
+	const sessionId = insertTestSession(store.db);
+	for (let index = 0; index < count; index += 1) {
+		insertScopedMemory(store, {
+			scopeId: "local-default",
+			sessionId,
+			title: `filler document ${index}`,
+			body: "filler text",
+		});
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2279,6 +2296,9 @@ describe("superseded entries demotion", () => {
 	});
 
 	it("demotes an entry whose metadata marks it superseded, without excluding it", () => {
+		// The query term sits inside longer Han runs, so this exercises the
+		// substring fallback; both paths converge on the same scoreResult
+		// penalty via rerankResults.
 		const fresh = insertScopedMemory(store, {
 			scopeId: "local-default",
 			title: "内存溢出修复方案",
@@ -2288,14 +2308,149 @@ describe("superseded entries demotion", () => {
 			scopeId: "local-default",
 			title: "内存溢出处理",
 			body: "unrelated",
+			metadataJson: JSON.stringify({
+				superseded_by: fresh,
+				superseded_at: "2026-12-15T00:00:00Z",
+			}),
 		});
-		store.db
-			.prepare("UPDATE memory_items SET metadata_json = ? WHERE id = ?")
-			.run(JSON.stringify({ superseded_by: fresh, superseded_at: "2026-12-15T00:00:00Z" }), stale);
 
 		const results = store.search("溢出");
 
 		expect(results.map((item) => item.id)).toEqual([fresh, stale]);
+		const freshItem = results.find((item) => item.id === fresh);
+		const staleItem = results.find((item) => item.id === stale);
+		expect(freshItem).toBeDefined();
+		expect(staleItem).toBeDefined();
+		expect(scoreResult(store, staleItem as MemoryResult).superseded_penalty).toBeGreaterThan(0);
+		expect(scoreResult(store, freshItem as MemoryResult).superseded_penalty).toBe(0);
+	});
+
+	it("demotes on the FTS path too, with a non-degenerate bm25 base", () => {
+		// Fillers keep the term rare (df << N) so the bm25 base is well above
+		// zero; in a 2-doc index df=N would zero the base and test the wrong
+		// thing. Both titles have equal token counts, so bases tie pre-penalty.
+		insertFillerRows(store, 30);
+		const fresh = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha remedy plan final",
+			body: "unrelated",
+		});
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha remedy plan draft",
+			body: "unrelated",
+			metadataJson: JSON.stringify({ superseded_by: fresh }),
+		});
+
+		expect(store.search("alpha").map((item) => item.id)).toEqual([fresh, stale]);
+	});
+
+	it("still returns a sole superseded entry (demote, never exclude)", () => {
+		// Under the additive penalty the combined score goes negative here;
+		// rerankResults slices without a sign filter. This pins that coupling
+		// explicitly instead of leaving "never exclude" implicit.
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "内存溢出处理",
+			body: "unrelated",
+			metadataJson: JSON.stringify({ superseded_by: 999999 }),
+		});
+
+		expect(store.search("溢出").map((item) => item.id)).toEqual([stale]);
+	});
+});
+
+describe("superseded penalty characterization", () => {
+	let directory: string;
+	let store: MemoryStore;
+
+	beforeEach(() => {
+		directory = mkdtempSync(join(tmpdir(), "codemem-superseded-char-"));
+		store = new MemoryStore(join(directory, "test.sqlite"), {
+			keysDir: join(directory, "keys"),
+		});
+	});
+
+	afterEach(() => {
+		store.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+
+	it("treats superseded_by null as not superseded", () => {
+		const fresh = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "内存溢出修复方案",
+			body: "unrelated",
+		});
+		const nullMarked = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "内存溢出处理",
+			body: "unrelated",
+			metadataJson: JSON.stringify({ superseded_by: null }),
+		});
+
+		// Equal bases and no penalty: newest-first order is preserved.
+		expect(store.search("溢出").map((item) => item.id)).toEqual([nullMarked, fresh]);
+	});
+
+	it("still returns a sole superseded FTS hit even when combined goes negative", () => {
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha remedy",
+			body: "unrelated",
+			metadataJson: JSON.stringify({ superseded_by: 999999 }),
+		});
+
+		expect(store.search("alpha").map((item) => item.id)).toEqual([stale]);
+	});
+
+	it("lets a much stronger superseded hit outrank a weak live one (policy)", () => {
+		// Demotion is a fixed handicap, not subordination: a large relevance
+		// margin can overcome the marker. Pins that policy choice (mirrored
+		// by the recall hook's proportional factor) instead of leaving it
+		// implicit in the penalty constant.
+		insertFillerRows(store, 30);
+		const fresh = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "unrelated heading about various other topics entirely",
+			body: "alpha",
+		});
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha alpha alpha alpha",
+			body: "x",
+			metadataJson: JSON.stringify({ superseded_by: fresh }),
+		});
+
+		expect(store.search("alpha").map((item) => item.id)).toEqual([stale, fresh]);
+	});
+
+	it("keeps the penalty in the zero-score pack fusion channel", () => {
+		// pack.ts re-scores candidates with score forced to 0 as the fusion
+		// secondary key; an additive penalty still applies there, while a
+		// base-proportional penalty would vanish at base=0.
+		const fresh = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha remedy plan final",
+			body: "unrelated",
+		});
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha remedy plan draft",
+			body: "unrelated",
+			metadataJson: JSON.stringify({ superseded_by: fresh }),
+		});
+		const staleItem = store.search("alpha").find((item) => item.id === stale);
+		expect(staleItem).toBeDefined();
+		const marked = scoreResult(store, { ...(staleItem as MemoryResult), score: 0 });
+		const unmarked = scoreResult(store, {
+			...(staleItem as MemoryResult),
+			score: 0,
+			metadata: {},
+		});
+		expect(marked.superseded_penalty).toBeGreaterThan(0);
+		expect(unmarked.superseded_penalty).toBe(0);
+		expect(marked.combined_score ?? 0).toBeLessThan(unmarked.combined_score ?? 0);
 	});
 });
 
