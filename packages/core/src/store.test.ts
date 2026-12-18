@@ -2739,3 +2739,64 @@ describe("updateMemory (top-level)", () => {
 		);
 	});
 });
+
+describe("updateMemoryForUser title", () => {
+	let directory: string;
+	let store: MemoryStore;
+
+	beforeEach(() => {
+		directory = mkdtempSync(join(tmpdir(), "codemem-store-title-"));
+		store = new MemoryStore(join(directory, "test.sqlite"), {
+			keysDir: join(directory, "keys"),
+		});
+	});
+
+	afterEach(() => {
+		store.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+
+	it("updates title only, bumps rev, and clears dedup_key", () => {
+		const sessionId = insertTestSession(store.db);
+		const memId = store.remember(sessionId, "discovery", "Old Title", "Body");
+		const before = store.get(memId);
+		const dedupBefore = (
+			store.db.prepare("SELECT dedup_key FROM memory_items WHERE id = ?").get(memId) as {
+				dedup_key: string | null;
+			}
+		).dedup_key;
+		expect(dedupBefore).not.toBeNull();
+
+		const updated = store.updateMemoryForUser(memId, { title: "New Title" });
+
+		expect(updated.title).toBe("New Title");
+		expect(updated.rev).toBe((before?.rev as number) + 1);
+		const dedupAfter = (
+			store.db.prepare("SELECT dedup_key FROM memory_items WHERE id = ?").get(memId) as {
+				dedup_key: string | null;
+			}
+		).dedup_key;
+		expect(dedupAfter).toBeNull();
+	});
+
+	it("rejects an empty title and an empty patch", () => {
+		const sessionId = insertTestSession(store.db);
+		const memId = store.remember(sessionId, "discovery", "Title", "Body");
+
+		expect(() => store.updateMemoryForUser(memId, { title: "   " })).toThrow(
+			/title must be a non-empty string/,
+		);
+		expect(() => store.updateMemoryForUser(memId, {})).toThrow(/nothing to update/);
+	});
+
+	it("redacts secrets in the new title", () => {
+		const sessionId = insertTestSession(store.db);
+		const memId = store.remember(sessionId, "discovery", "Title", "Body");
+
+		const updated = store.updateMemoryForUser(memId, {
+			title: "creds AKIAIOSFODNN7EXAMPLE here",
+		});
+
+		expect(updated.title).not.toContain("AKIAIOSFODNN7EXAMPLE");
+	});
+});

@@ -32,4 +32,21 @@ describe("createCodememMcpServer", () => {
 			"memory_update",
 		]);
 	});
+
+	it("memory_update schema accepts title but rejects unknown keys", () => {
+		const server = createCodememMcpServer({} as MemoryStore, { defaultProject: null });
+		const tools = (
+			server as unknown as {
+				_registeredTools: Record<
+					string,
+					{ inputSchema: { safeParse: (value: unknown) => { success: boolean } } }
+				>;
+			}
+		)._registeredTools;
+		const schema = tools.memory_update?.inputSchema;
+
+		expect(schema?.safeParse({ memory_id: 1, title: "New Title" }).success).toBe(true);
+		expect(schema?.safeParse({ memory_id: 1, bogus_key: 1 }).success).toBe(false);
+		expect(schema?.safeParse({ memory_id: 1, title: "" }).success).toBe(false);
+	});
 });

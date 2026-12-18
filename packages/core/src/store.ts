@@ -2041,15 +2041,43 @@ export class MemoryStore {
 
 	/** Validate an update patch before any scan or write. */
 	private assertValidUpdatePatch(patch: {
+		title?: string;
 		bodyText?: string;
 		metadataPatch?: Record<string, unknown>;
 	}): void {
 		const metaPatch = patch.metadataPatch ?? {};
-		if (patch.bodyText === undefined && Object.keys(metaPatch).length === 0) {
-			throw new Error("nothing to update: provide bodyText or metadataPatch");
+		if (
+			patch.title === undefined &&
+			patch.bodyText === undefined &&
+			Object.keys(metaPatch).length === 0
+		) {
+			throw new Error("nothing to update: provide title, bodyText or metadataPatch");
 		}
+		MemoryStore.assertValidUpdateTitle(patch.title);
 		MemoryStore.assertValidUpdateBody(patch.bodyText);
 		MemoryStore.assertValidMetadataPatch(metaPatch);
+	}
+
+	/**
+	 * UPDATE fields for a title change: the redacted title, plus `dedup_key`
+	 * cleared when the title actually changed (the key derives from the old
+	 * title; the dedup backfill re-keys renamed rows).
+	 */
+	private static titleUpdateFields(
+		currentTitle: string,
+		titleScan: ReturnType<SecretScanner["scan"]> | null,
+	): Record<string, unknown> {
+		if (!titleScan) return {};
+		return titleScan.redacted !== currentTitle
+			? { title: titleScan.redacted, dedup_key: null }
+			: { title: titleScan.redacted };
+	}
+
+	private static assertValidUpdateTitle(title: string | undefined): void {
+		if (title === undefined) return;
+		if (typeof title !== "string" || title.trim().length === 0) {
+			throw new Error("title must be a non-empty string");
+		}
 	}
 
 	private static assertValidUpdateBody(bodyText: string | undefined): void {
@@ -2101,18 +2129,25 @@ export class MemoryStore {
 	}
 
 	/** Secret-scan patch values; redacted forms are what get stored. */
-	private scanUpdatePatch(patch: { bodyText?: string; metadataPatch?: Record<string, unknown> }): {
+	private scanUpdatePatch(patch: {
+		title?: string;
+		bodyText?: string;
+		metadataPatch?: Record<string, unknown>;
+	}): {
+		titleScan: ReturnType<SecretScanner["scan"]> | null;
 		bodyScan: ReturnType<SecretScanner["scan"]> | null;
 		safeMetaPatch: Record<string, unknown>;
 		metaDetections: ScanDetection[];
 	} {
+		const titleScan = patch.title !== undefined ? this.scanner.scan(patch.title) : null;
 		const bodyScan = patch.bodyText !== undefined ? this.scanner.scan(patch.bodyText) : null;
 		const metaPatch = patch.metadataPatch ?? {};
 		if (Object.keys(metaPatch).length === 0) {
-			return { bodyScan, safeMetaPatch: {}, metaDetections: [] };
+			return { titleScan, bodyScan, safeMetaPatch: {}, metaDetections: [] };
 		}
 		const scan = this.scanner.redactValue(metaPatch);
 		return {
+			titleScan,
 			bodyScan,
 			safeMetaPatch: scan.value as Record<string, unknown>,
 			metaDetections: [...scan.detections],
@@ -2122,7 +2157,7 @@ export class MemoryStore {
 	/** Read eligibility alone cannot authorize a user content change. */
 	updateMemoryForUser(
 		memoryId: number,
-		patch: { bodyText?: string; metadataPatch?: Record<string, unknown> },
+		patch: { title?: string; bodyText?: string; metadataPatch?: Record<string, unknown> },
 		options: { expectedRev?: number } = {},
 	): MemoryItemResponse {
 		return this.db
@@ -2135,24 +2170,25 @@ export class MemoryStore {
 	}
 
 	/**
-	 * Update body text and/or governed metadata keys of an active, locally
-	 * owned memory. `metadataPatch` accepts only the allowlisted governance
-	 * keys; a null value deletes that key. Writes are secret-scanned first
-	 * (the originals never reach disk, same rule as remember), the revision
-	 * bump and replication op happen in the same transaction — if the op
-	 * cannot be recorded the whole update rolls back, because peers that
-	 * already acked the previous revision would otherwise never learn of
-	 * this change and the stores would silently diverge.
-	 * Throws on invalid patch, not found, not owned by this device, shared
-	 * mutation while sync needs attention, or expectedRev conflict.
+	 * Update title, body text and/or governed metadata keys of an active,
+	 * locally owned memory. `metadataPatch` accepts only the allowlisted
+	 * governance keys; a null value deletes that key. A title change clears
+	 * `dedup_key` (derived from the old title; the dedup backfill re-keys).
+	 * Writes are secret-scanned first (the originals never reach disk, same
+	 * rule as remember), the revision bump and replication op happen in the
+	 * same transaction — if the op cannot be recorded the whole update rolls
+	 * back, because peers that already acked the previous revision would
+	 * otherwise never learn of this change and the stores would silently
+	 * diverge. Throws on invalid patch, not found, not owned by this device,
+	 * shared mutation while sync needs attention, or expectedRev conflict.
 	 */
 	updateMemory(
 		memoryId: number,
-		patch: { bodyText?: string; metadataPatch?: Record<string, unknown> },
+		patch: { title?: string; bodyText?: string; metadataPatch?: Record<string, unknown> },
 		options: { expectedRev?: number } = {},
 	): MemoryItemResponse {
 		this.assertValidUpdatePatch(patch);
-		const { bodyScan, safeMetaPatch, metaDetections } = this.scanUpdatePatch(patch);
+		const { titleScan, bodyScan, safeMetaPatch, metaDetections } = this.scanUpdatePatch(patch);
 
 		return this.db
 			.transaction(() => {
@@ -2177,6 +2213,7 @@ export class MemoryStore {
 				this.d
 					.update(schema.memoryItems)
 					.set({
+						...MemoryStore.titleUpdateFields(row.title, titleScan),
 						...(bodyScan ? { body_text: bodyScan.redacted } : {}),
 						metadata_json: toJson(meta),
 						updated_at: now,
@@ -2188,6 +2225,7 @@ export class MemoryStore {
 				recordReplicationOp(this.db, { memoryId, opType: "upsert", deviceId: this.deviceId });
 				queueVectorBackfill(this.db, { upsertMemoryIds: [memoryId], deleteMemoryIds: [] });
 
+				if (titleScan) this.logSecretRedactions(memoryId, "title", titleScan.detections);
 				if (bodyScan) this.logSecretRedactions(memoryId, "body", bodyScan.detections);
 				if (metaDetections.length > 0) {
 					this.logSecretRedactions(memoryId, "metadata", metaDetections);

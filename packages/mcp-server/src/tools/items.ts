@@ -41,6 +41,7 @@ const forgetInputSchema = {
 
 const updateInputSchema = {
 	memory_id: z.number().int().positive().describe("Memory ID to update"),
+	title: z.string().min(1).optional().describe("New title (omit to keep the existing title)"),
 	body: z
 		.string()
 		.max(1_000_000)
@@ -199,8 +200,11 @@ function registerUpdateTool(server: McpServer, context: ToolRegistrationContext)
 		"memory_update",
 		{
 			description:
-				"Update a memory's body and/or governed metadata keys (superseded_by, superseded_at) by exact ID. Secret-scanned before writing; bumps the revision. Optional filters must match or the tool returns not_found.",
-			inputSchema: z.object(updateInputSchema),
+				"Update a memory's title, body and/or governed metadata keys (superseded_by, superseded_at) by exact ID. Secret-scanned before writing; bumps the revision. Unknown arguments are rejected. Optional filters must match or the tool returns not_found.",
+			// Strict on purpose (single-point exception to the strip-unknown
+			// contract): a silently ignored key here still bumps rev, which
+			// reads as success — reject unknown arguments loudly instead.
+			inputSchema: z.strictObject(updateInputSchema),
 			outputSchema: toolOutputSchemas.memory_update,
 			annotations: toolAnnotations.memory_update,
 		},
@@ -209,7 +213,12 @@ function registerUpdateTool(server: McpServer, context: ToolRegistrationContext)
 				const updated = updateMemoryForMcp(
 					context.store,
 					args.memory_id,
-					{ body: args.body, metadataPatch: args.metadata_patch, expectedRev: args.expected_rev },
+					{
+						title: args.title,
+						body: args.body,
+						metadataPatch: args.metadata_patch,
+						expectedRev: args.expected_rev,
+					},
 					buildFilters(args, null),
 				);
 				if (!updated) {

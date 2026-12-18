@@ -176,6 +176,7 @@ function forgetMemoryAction(idStr: string, opts: DbOpts & JsonOpts): void {
 }
 
 interface UpdateMemoryOptions extends DbOpts, JsonOpts {
+	title?: string;
 	body?: string;
 	bodyFile?: string;
 	metadataFile?: string;
@@ -240,7 +241,7 @@ function updateMemoryAction(idStr: string, opts: UpdateMemoryOptions): void {
 	try {
 		const updated = store.updateMemoryForUser(
 			memoryId,
-			{ bodyText, metadataPatch },
+			{ title: opts.title, bodyText, metadataPatch },
 			{ expectedRev },
 		);
 		if (opts.json) {
@@ -361,9 +362,10 @@ function createUpdateMemoryCommand(): Command {
 	const cmd = new Command("update")
 		.configureHelp(helpStyle)
 		.description(
-			"Update a memory body and/or governed metadata keys (superseded_by, superseded_at; null deletes a key). Body from --body, --body-file, or stdin.",
+			"Update a memory title, body and/or governed metadata keys (superseded_by, superseded_at; null deletes a key). Body from --body, --body-file, or stdin.",
 		)
 		.argument("<id>", "memory ID")
+		.option("--title <title>", "new title")
 		.option("--body <text>", "new body text")
 		.option("--body-file <path>", "read new body text from file")
 		.option("--metadata-file <path>", "JSON object file with metadata patch")
