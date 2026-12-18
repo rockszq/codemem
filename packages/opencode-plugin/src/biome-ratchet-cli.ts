@@ -333,15 +333,50 @@ function isIgnorePath(filePath: string): boolean {
 	return filePath.endsWith(".gitignore") || filePath.endsWith(".ignore");
 }
 
-async function runBiome(directory: string, entrypoint: string): Promise<string> {
-	const result = await runCommand(
-		process.execPath,
-		[entrypoint, "lint", "--reporter=json", "--max-diagnostics=none", "."],
-		{
-			cwd: directory,
-			allowedExitCodes: [0, 1],
-		},
-	);
+function changedPathTargets(changes: ChangedPath[]): { base: string[]; head: string[] } {
+	const pick = (key: "beforePath" | "afterPath"): string[] => [
+		...new Set(changes.flatMap((change) => (change[key] ? [change[key]] : []))),
+	];
+	return { base: pick("beforePath"), head: pick("afterPath") };
+}
+
+async function runSnapshotBiomes(
+	baseDirectory: string,
+	headDirectory: string,
+	entrypoint: string,
+	changes: ChangedPath[],
+): Promise<[string, string]> {
+	const targets = changedPathTargets(changes);
+	return Promise.all([
+		runBiome(baseDirectory, entrypoint, targets.base),
+		runBiome(headDirectory, entrypoint, targets.head),
+	]);
+}
+
+async function runBiome(
+	directory: string,
+	entrypoint: string,
+	targets: string[] = [],
+): Promise<string> {
+	// Scoped runs lint only the changed paths: the comparison below reads
+	// diagnostics for changed paths exclusively, so scanning the whole tree
+	// in both snapshots was most of the hook's wall time. Unknown/ignored
+	// targets are skipped by the flag; an empty target list falls back to a
+	// full scan (defensive: no changed paths means nothing to compare).
+	const args =
+		targets.length > 0
+			? [
+					"lint",
+					"--reporter=json",
+					"--max-diagnostics=none",
+					"--files-ignore-unknown=true",
+					...targets,
+				]
+			: ["lint", "--reporter=json", "--max-diagnostics=none", "."];
+	const result = await runCommand(process.execPath, [entrypoint, ...args], {
+		cwd: directory,
+		allowedExitCodes: [0, 1],
+	});
 	return result.stdout;
 }
 
@@ -496,37 +531,34 @@ export async function runRatchet(
 		headSnapshot = await addSnapshot(root, temporaryRoot, "head", headCommit);
 		await dependencies.afterSnapshot?.();
 
-		const {
-			baseConfigPath,
-			headConfigPath,
-			baseConfigText,
-			headConfigText,
-			baseLockfile,
-			headLockfile,
-			changes,
-			changesWithSources,
-		} = await loadSnapshotInputs(root, baseSnapshot, headSnapshot);
-		await copyFile(headConfigPath, baseConfigPath);
-		await applyHeadIgnorePolicy(changes, baseSnapshot.directory, headSnapshot.directory);
-		const [baseOutput, headOutput] = await Promise.all([
-			runBiome(baseSnapshot.directory, entrypoint),
-			runBiome(headSnapshot.directory, entrypoint),
-		]);
+		const inputs = await loadSnapshotInputs(root, baseSnapshot, headSnapshot);
+		await copyFile(inputs.headConfigPath, inputs.baseConfigPath);
+		await applyHeadIgnorePolicy(inputs.changes, baseSnapshot.directory, headSnapshot.directory);
+		const [baseOutput, headOutput] = await runSnapshotBiomes(
+			baseSnapshot.directory,
+			headSnapshot.directory,
+			entrypoint,
+			inputs.changes,
+		);
 		const comparison = compareBiomeReports({
 			baseOutput,
 			headOutput,
-			baseConfigText,
-			headConfigText,
-			changes: changesWithSources,
+			baseConfigText: inputs.baseConfigText,
+			headConfigText: inputs.headConfigText,
+			changes: inputs.changesWithSources,
 		});
 		comparison.policyViolations.push(
-			...compareBiomeToolPolicy(baseLockfile, headLockfile, changesWithSources),
+			...compareBiomeToolPolicy(
+				inputs.baseLockfile,
+				inputs.headLockfile,
+				inputs.changesWithSources,
+			),
 		);
 		return {
 			mode: snapshotMode(options),
 			base: baseCommit,
 			head: options.head ? headCommit : null,
-			changedFiles: changes.length,
+			changedFiles: inputs.changes.length,
 			...comparison,
 		};
 	} finally {
