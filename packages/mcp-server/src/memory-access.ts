@@ -56,6 +56,7 @@ export function forgetMemoryForMcp(
 }
 
 export interface UpdateMemoryForMcpInput {
+	title?: string;
 	body?: string;
 	metadataPatch?: Record<string, unknown>;
 	expectedRev?: number;
@@ -71,7 +72,7 @@ export function updateMemoryForMcp(
 	if (!item) return null;
 	return store.updateMemoryForUser(
 		memoryId,
-		{ bodyText: input.body, metadataPatch: input.metadataPatch },
+		{ title: input.title, bodyText: input.body, metadataPatch: input.metadataPatch },
 		{ expectedRev: input.expectedRev },
 	);
 }
