@@ -25,6 +25,20 @@ import {
 	updateMemoryCommand,
 } from "./memory.js";
 
+// Simulate an empty piped stdin: fd 0 reads return "" instead of blocking on
+// the worker's open stdin (a real pipe with no data closes and reads empty).
+vi.mock("node:fs", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs")>();
+	const readFileSync = ((fd: unknown, ...rest: unknown[]) =>
+		fd === 0
+			? ""
+			: (actual.readFileSync as (...a: unknown[]) => unknown)(
+					fd,
+					...rest,
+				)) as typeof actual.readFileSync;
+	return { ...actual, readFileSync };
+});
+
 vi.mock("../../../core/src/embeddings.js", async () => {
 	const actual = await vi.importActual<typeof import("../../../core/src/embeddings.js")>(
 		"../../../core/src/embeddings.js",
@@ -961,6 +975,35 @@ describe("memory command scope safety", () => {
 		} finally {
 			process.exitCode = originalExitCode;
 			logSpy.mockRestore();
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("updateMemoryCommand stdin body", () => {
+	it("treats an empty piped stdin as no body supplied (title-only update)", async () => {
+		const tmpDir = mkdtempSync(join(tmpdir(), "codemem-cli-update-"));
+		const dbPath = join(tmpDir, "test.sqlite");
+		const store = new MemoryStore(dbPath, { keysDir: join(tmpDir, "keys") });
+		try {
+			const sessionId = store.startSession({ cwd: tmpDir, project: "test-project" });
+			const memId = store.remember(sessionId, "discovery", "Old Title", "Keep this body");
+			const originalExitCode = process.exitCode;
+			process.exitCode = undefined;
+			try {
+				await updateMemoryCommand.parseAsync(
+					[String(memId), "--title", "New Title", "--db", dbPath],
+					{ from: "user" },
+				);
+				expect(process.exitCode).toBeUndefined();
+				const updated = store.get(memId);
+				expect(updated?.title).toBe("New Title");
+				expect(updated?.body_text).toBe("Keep this body");
+			} finally {
+				process.exitCode = originalExitCode;
+			}
+		} finally {
+			store.close();
 			rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});

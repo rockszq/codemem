@@ -195,7 +195,13 @@ function failUpdate(opts: JsonOpts, code: string, message: string): void {
 function resolveUpdateBody(opts: UpdateMemoryOptions): string | undefined {
 	if (opts.bodyFile) return readFileSync(opts.bodyFile, "utf-8");
 	if (opts.body !== undefined) return opts.body;
-	if (!process.stdin.isTTY) return readFileSync(0, "utf-8");
+	if (!process.stdin.isTTY) {
+		// An empty piped stdin means "no body supplied" (title-only updates
+		// from scripts): passing "" on would fail validation. An explicit
+		// --body "" is still rejected loudly by the store.
+		const piped = readFileSync(0, "utf-8");
+		return piped.trim() ? piped : undefined;
+	}
 	return undefined;
 }
 
