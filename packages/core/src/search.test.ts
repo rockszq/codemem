@@ -13,6 +13,7 @@ import {
 	ownershipFilterContext,
 	recencyScore,
 	rerankResults,
+	scoreResult,
 } from "./search.js";
 import { MemoryStore } from "./store.js";
 import * as syncIdentity from "./sync-identity.js";
@@ -111,6 +112,7 @@ function insertScopedMemory(
 		kind?: string;
 		createdAt?: string;
 		visibility?: string;
+		metadataJson?: string;
 	},
 ): number {
 	const sessionId = input.sessionId ?? insertTestSession(store.db);
@@ -120,7 +122,7 @@ function insertScopedMemory(
 			`INSERT INTO memory_items(
 				session_id, kind, title, body_text, confidence, tags_text, active,
 				created_at, updated_at, metadata_json, rev, visibility, scope_id
-			 ) VALUES (?, ?, ?, ?, 0.5, '', 1, ?, ?, '{}', 1, ?, ?)`,
+			 ) VALUES (?, ?, ?, ?, 0.5, '', 1, ?, ?, ?, 1, ?, ?)`,
 		)
 		.run(
 			sessionId,
@@ -129,10 +131,25 @@ function insertScopedMemory(
 			input.body,
 			timestamp,
 			timestamp,
+			input.metadataJson ?? "{}",
 			input.visibility ?? "shared",
 			input.scopeId,
 		);
 	return Number(info.lastInsertRowid);
+}
+
+/** Insert topic-free rows through the FTS-populating path so term statistics
+ * (df/N) in the index reflect a realistic store size. */
+function insertFillerRows(store: MemoryStore, count: number): void {
+	const sessionId = insertTestSession(store.db);
+	for (let index = 0; index < count; index += 1) {
+		insertScopedMemory(store, {
+			scopeId: "local-default",
+			sessionId,
+			title: `filler document ${index}`,
+			body: "filler text",
+		});
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2581,6 +2598,9 @@ describe("superseded entries demotion", () => {
 	});
 
 	it("demotes an entry whose metadata marks it superseded, without excluding it", () => {
+		// The query term sits inside longer Han runs, so this exercises the
+		// substring fallback; both paths converge on the same scoreResult
+		// penalty via rerankResults.
 		const fresh = insertScopedMemory(store, {
 			scopeId: "local-default",
 			title: "内存溢出修复方案",
@@ -2590,13 +2610,374 @@ describe("superseded entries demotion", () => {
 			scopeId: "local-default",
 			title: "内存溢出处理",
 			body: "unrelated",
+			metadataJson: JSON.stringify({
+				superseded_by: fresh,
+				superseded_at: "2026-12-15T00:00:00Z",
+			}),
 		});
-		store.db
-			.prepare("UPDATE memory_items SET metadata_json = ? WHERE id = ?")
-			.run(JSON.stringify({ superseded_by: fresh, superseded_at: "2026-12-15T00:00:00Z" }), stale);
 
 		const results = store.search("溢出");
 
 		expect(results.map((item) => item.id)).toEqual([fresh, stale]);
+		const freshItem = results.find((item) => item.id === fresh);
+		const staleItem = results.find((item) => item.id === stale);
+		expect(freshItem).toBeDefined();
+		expect(staleItem).toBeDefined();
+		expect(scoreResult(store, staleItem as MemoryResult).superseded_penalty).toBeGreaterThan(0);
+		expect(scoreResult(store, freshItem as MemoryResult).superseded_penalty).toBe(0);
+	});
+
+	it("demotes on the FTS path too, with a non-degenerate bm25 base", () => {
+		// Fillers keep the term rare (df << N) so the bm25 base is well above
+		// zero; in a 2-doc index df=N would zero the base and test the wrong
+		// thing. Both titles have equal token counts, so bases tie pre-penalty.
+		insertFillerRows(store, 30);
+		const fresh = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha remedy plan final",
+			body: "unrelated",
+		});
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha remedy plan draft",
+			body: "unrelated",
+			metadataJson: JSON.stringify({ superseded_by: fresh }),
+		});
+
+		expect(store.search("alpha").map((item) => item.id)).toEqual([fresh, stale]);
+	});
+
+	it("still returns a sole superseded entry (demote, never exclude)", () => {
+		// Under the additive penalty the combined score goes negative here;
+		// rerankResults slices without a sign filter. This pins that coupling
+		// explicitly instead of leaving "never exclude" implicit.
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "内存溢出处理",
+			body: "unrelated",
+			metadataJson: JSON.stringify({ superseded_by: 999999 }),
+		});
+
+		expect(store.search("溢出").map((item) => item.id)).toEqual([stale]);
+	});
+});
+
+describe("superseded penalty characterization", () => {
+	let directory: string;
+	let store: MemoryStore;
+
+	beforeEach(() => {
+		directory = mkdtempSync(join(tmpdir(), "codemem-superseded-char-"));
+		store = new MemoryStore(join(directory, "test.sqlite"), {
+			keysDir: join(directory, "keys"),
+		});
+	});
+
+	afterEach(() => {
+		store.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+
+	it("treats superseded_by null as not superseded", () => {
+		const fresh = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "内存溢出修复方案",
+			body: "unrelated",
+		});
+		const nullMarked = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "内存溢出处理",
+			body: "unrelated",
+			metadataJson: JSON.stringify({ superseded_by: null }),
+		});
+
+		// Equal bases and no penalty: newest-first order is preserved.
+		expect(store.search("溢出").map((item) => item.id)).toEqual([nullMarked, fresh]);
+	});
+
+	it("still returns a sole superseded FTS hit even when combined goes negative", () => {
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha remedy",
+			body: "unrelated",
+			metadataJson: JSON.stringify({ superseded_by: 999999 }),
+		});
+
+		expect(store.search("alpha").map((item) => item.id)).toEqual([stale]);
+	});
+
+	it("lets a much stronger superseded hit outrank a weak live one (policy)", () => {
+		// Demotion is a fixed handicap, not subordination: a large relevance
+		// margin can overcome the marker. Pins that policy choice (mirrored
+		// by the recall hook's proportional factor) instead of leaving it
+		// implicit in the penalty constant.
+		insertFillerRows(store, 30);
+		const fresh = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "unrelated heading about various other topics entirely",
+			body: "alpha",
+		});
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha alpha alpha alpha",
+			body: "x",
+			metadataJson: JSON.stringify({ superseded_by: fresh }),
+		});
+
+		expect(store.search("alpha").map((item) => item.id)).toEqual([stale, fresh]);
+	});
+
+	it("keeps the penalty in the zero-score pack fusion channel", () => {
+		// pack.ts re-scores candidates with score forced to 0 as the fusion
+		// secondary key; an additive penalty still applies there, while a
+		// base-proportional penalty would vanish at base=0.
+		const fresh = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha remedy plan final",
+			body: "unrelated",
+		});
+		const stale = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "alpha remedy plan draft",
+			body: "unrelated",
+			metadataJson: JSON.stringify({ superseded_by: fresh }),
+		});
+		const staleItem = store.search("alpha").find((item) => item.id === stale);
+		expect(staleItem).toBeDefined();
+		const marked = scoreResult(store, { ...(staleItem as MemoryResult), score: 0 });
+		const unmarked = scoreResult(store, {
+			...(staleItem as MemoryResult),
+			score: 0,
+			metadata: {},
+		});
+		expect(marked.superseded_penalty).toBeGreaterThan(0);
+		expect(unmarked.superseded_penalty).toBe(0);
+		expect(marked.combined_score ?? 0).toBeLessThan(unmarked.combined_score ?? 0);
+	});
+});
+
+describe("CJK substring fallback bounds", () => {
+	let directory: string;
+	let store: MemoryStore;
+
+	beforeEach(() => {
+		directory = mkdtempSync(join(tmpdir(), "codemem-cjk-bounds-"));
+		store = new MemoryStore(join(directory, "test.sqlite"), {
+			keysDir: join(directory, "keys"),
+		});
+	});
+
+	afterEach(() => {
+		store.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+
+	it("does not let an ignored FTS operator supply the only fallback match", () => {
+		const orbs = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "unrelated title",
+			body: "colorful orbs everywhere",
+		});
+		const dispatch = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "派发路由规则说明",
+			body: "unrelated",
+		});
+
+		const results = store.search("派发路由 OR");
+
+		// Only the dispatch row may match: "or" is an operator expandQuery
+		// drops, so the substring path must not qualify the orbs row on the
+		// "or" inside "colorful orbs". Title score 1.0 proves the hit came
+		// from the substring path, not FTS.
+		expect(results.map((item) => item.id)).toEqual([dispatch]);
+		expect(results[0]?.score).toBe(1);
+		expect(results.map((item) => item.id)).not.toContain(orbs);
+	});
+
+	it("honors project filters in the fallback candidate step", () => {
+		const sessionId = insertTestSession(store.db);
+		store.db.prepare("UPDATE sessions SET project = ? WHERE id = ?").run("proj-a", sessionId);
+		const inProject = insertScopedMemory(store, {
+			scopeId: "local-default",
+			sessionId,
+			title: "内存溢出问题处理",
+			body: "unrelated",
+		});
+		insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "内存溢出复现记录",
+			body: "unrelated",
+		});
+
+		expect(store.search("溢出", 10, { project: "proj-a" }).map((item) => item.id)).toEqual([
+			inProject,
+		]);
+		expect(store.search("溢出", 10, { project: "proj-b" })).toEqual([]);
+	});
+
+	it("bounds the fallback scan to the newest candidate window on a large store", () => {
+		const sessionId = insertTestSession(store.db);
+		const filler = "x".repeat(2048);
+		const insert = store.db.prepare(
+			`INSERT INTO memory_items(session_id, kind, title, body_text, confidence,
+					tags_text, active, created_at, updated_at, metadata_json, rev, visibility, scope_id)
+				 VALUES (?, 'discovery', ?, ?, 0.5, '', 1, ?, ?, '{}', 1, 'shared', 'local-default')`,
+		);
+		const oldestCreated = "2026-01-01T00:00:00.000Z";
+		const newestCreated = "2026-12-01T00:00:00.000Z";
+		// The needle sits in the oldest row: newest-first the candidate
+		// walk exhausts its byte/row budget long before reaching it, so
+		// the fallback must return nothing instead of scanning the store.
+		store.db.transaction(() => {
+			insert.run(sessionId, "内存溢出问题处理", filler, oldestCreated, oldestCreated);
+			const total = MAX_FALLBACK_CANDIDATE_ROWS + 50;
+			for (let index = 1; index < total; index += 1) {
+				insert.run(sessionId, `filler row ${index}`, filler, newestCreated, newestCreated);
+			}
+		})();
+
+		expect(store.search("溢出")).toEqual([]);
+
+		const newestNeedle = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "内存溢出问题记录",
+			body: "unrelated",
+			createdAt: "2026-12-02T00:00:00.000Z",
+		});
+		expect(store.search("溢出").map((item) => item.id)).toContain(newestNeedle);
+	}, 30_000);
+});
+
+describe("CJK substring fallback visit and byte budgets", () => {
+	let directory: string;
+	let store: MemoryStore;
+
+	beforeEach(() => {
+		directory = mkdtempSync(join(tmpdir(), "codemem-cjk-budgets-"));
+		store = new MemoryStore(join(directory, "test.sqlite"), {
+			keysDir: join(directory, "keys"),
+		});
+	});
+
+	afterEach(() => {
+		store.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+	it("caps fallback visits before filtering on a selective project miss", () => {
+		const sessionA = insertTestSession(store.db);
+		store.db.prepare("UPDATE sessions SET project = ? WHERE id = ?").run("proj-a", sessionA);
+		const sessionB = insertTestSession(store.db);
+		store.db.prepare("UPDATE sessions SET project = ? WHERE id = ?").run("proj-b", sessionB);
+		const insert = store.db.prepare(
+			`INSERT INTO memory_items(session_id, kind, title, body_text, confidence,
+					tags_text, active, created_at, updated_at, metadata_json, rev, visibility, scope_id)
+				 VALUES (?, 'discovery', ?, ?, 0.5, '', 1, ?, ?, '{}', 1, 'shared', 'local-default')`,
+		);
+		const oldestCreated = "2026-01-01T00:00:00.000Z";
+		const newestCreated = "2026-12-01T00:00:00.000Z";
+		store.db.transaction(() => {
+			// The needle is in proj-b but older than the newest-visit window.
+			// Visits are capped BEFORE filters (MAX_FALLBACK_CANDIDATE_ROWS is
+			// the visit cap), so this selective miss cannot walk the whole
+			// store newest-first looking for proj-b rows.
+			insert.run(sessionB, "内存溢出问题处理", "unrelated", oldestCreated, oldestCreated);
+			const total = MAX_FALLBACK_CANDIDATE_ROWS + 50;
+			for (let index = 1; index < total; index += 1) {
+				insert.run(sessionA, `filler row ${index}`, "unrelated", newestCreated, newestCreated);
+			}
+		})();
+
+		expect(store.search("溢出", 10, { project: "proj-b" })).toEqual([]);
+	}, 30_000);
+
+	it("enforces the fallback byte budget in octets, excluding the crossing row", () => {
+		const sessionId = insertTestSession(store.db);
+		// ~2.9M CJK chars is 2.9M characters (under a char-counted budget) but
+		// ~8.7MB of octets (over the 8MiB budget). The term matches at the very
+		// start of the body, so a char-counted budget — or one that admits the
+		// row crossing the limit — would wrongly return this row.
+		const body = `溢出${"中".repeat(2_900_000)}`;
+		store.db
+			.prepare(
+				`INSERT INTO memory_items(session_id, kind, title, body_text, confidence,
+					tags_text, active, created_at, updated_at, metadata_json, rev, visibility, scope_id)
+			 VALUES (?, 'discovery', ?, ?, 0.5, '', 1, ?, ?, '{}', 1, 'shared', 'local-default')`,
+			)
+			.run(
+				sessionId,
+				"内存相关的记录",
+				body,
+				"2026-12-01T00:00:00.000Z",
+				"2026-12-01T00:00:00.000Z",
+			);
+
+		expect(store.search("溢出")).toEqual([]);
+	}, 30_000);
+
+	it("does not return inactive rows from the fallback fetch", () => {
+		const sessionId = insertTestSession(store.db);
+		store.db
+			.prepare(
+				`INSERT INTO memory_items(session_id, kind, title, body_text, confidence,
+					tags_text, active, created_at, updated_at, metadata_json, rev, visibility, scope_id)
+			 VALUES (?, 'discovery', ?, ?, 0.5, '', 0, ?, ?, '{}', 1, 'shared', 'local-default')`,
+			)
+			.run(
+				sessionId,
+				"内存溢出问题处理",
+				"unrelated",
+				"2026-12-01T00:00:00.000Z",
+				"2026-12-01T00:00:00.000Z",
+			);
+
+		// Candidate selection and result fetch share one statement/snapshot,
+		// so the fetch cannot resurrect a row the filters reject.
+		expect(store.search("溢出")).toEqual([]);
+	});
+});
+
+describe("CJK substring fallback term selection", () => {
+	let directory: string;
+	let store: MemoryStore;
+
+	beforeEach(() => {
+		directory = mkdtempSync(join(tmpdir(), "codemem-cjk-terms-"));
+		store = new MemoryStore(join(directory, "test.sqlite"), {
+			keysDir: join(directory, "keys"),
+		});
+	});
+
+	afterEach(() => {
+		store.close();
+		rmSync(directory, { recursive: true, force: true });
+	});
+
+	it("matches a Hangul term inside a longer indexed run", () => {
+		const id = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "한국어검색기능 개선 기록",
+			body: "unrelated",
+		});
+
+		// unicode61 indexes the whole Hangul run as one token, so MATCH cannot
+		// answer "검색"; the fallback must run for Hangul queries too.
+		const results = store.search("검색");
+		expect(results.map((item) => item.id)).toEqual([id]);
+		expect(results[0]?.score).toBe(1);
+		// Longer Hangul runs decompose into bigrams like Han runs (4 title hits).
+		expect(store.search("한국어검색")[0]?.score).toBe(4);
+	});
+
+	it("keeps tail bigrams when the fallback term cap trims the head", () => {
+		const id = insertScopedMemory(store, {
+			scopeId: "local-default",
+			title: "unrelated",
+			body: "终局落点在柳青完成时确认",
+		});
+
+		// 14-char query -> 13 bigrams, over the 12-term cap. This row contains
+		// only the last bigram (柳青); a head-only cap would miss it entirely.
+		expect(store.search("春夏秋冬梅兰竹菊松柏枫杨柳青").map((item) => item.id)).toEqual([id]);
 	});
 });
