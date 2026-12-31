@@ -2701,6 +2701,7 @@ describe("reassignMemoryScope for memories shared before Spaces", () => {
 	let fixture: ReturnType<typeof createStoreFixture>;
 	let store: MemoryStore;
 	let memoryId: number;
+	let oldMappingRoot: string | undefined;
 	beforeEach(() => {
 		fixture = createStoreFixture();
 		store = fixture.store;
@@ -2711,7 +2712,11 @@ describe("reassignMemoryScope for memories shared before Spaces", () => {
 		memoryId = store.remember(insertTestSession(store.db), "discovery", "Old", "Old body");
 		setMemory({ scope_id: LEGACY_REVIEW });
 	});
-	afterEach(() => fixture.cleanup());
+	afterEach(() => {
+		fixture.cleanup();
+		if (oldMappingRoot) rmSync(oldMappingRoot, { recursive: true, force: true });
+		oldMappingRoot = undefined;
+	});
 
 	function setMemory(columns: Record<string, unknown>) {
 		for (const [column, value] of Object.entries(columns))
@@ -2737,10 +2742,14 @@ describe("reassignMemoryScope for memories shared before Spaces", () => {
 	});
 
 	it("rolls back the scope it stamps when an old mapping files the memory in the review", () => {
-		store.db.prepare("UPDATE sessions SET cwd = '/work/old'").run();
+		// Use a real absolute path: scope resolution resolves session cwd before
+		// slash normalization, so a POSIX-only literal like /work/old stops matching
+		// the mapping identity on Windows (same fixture lesson as PR #3453).
+		oldMappingRoot = mkdtempSync(join(tmpdir(), "codemem-old-mapping-"));
+		store.db.prepare("UPDATE sessions SET cwd = ?").run(oldMappingRoot);
 		seedEarlierProjectMapping(store.db, {
-			workspaceIdentity: "/work/old",
-			projectPattern: "/work/old",
+			workspaceIdentity: oldMappingRoot,
+			projectPattern: oldMappingRoot,
 			scopeId: LEGACY_REVIEW,
 		});
 		// The upgrade would file a private memory in Local only, so its mapping still applies.

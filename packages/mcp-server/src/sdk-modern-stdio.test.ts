@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	CLIENT_CAPABILITIES_META_KEY,
 	CLIENT_INFO_META_KEY,
@@ -28,7 +29,7 @@ async function startFixture() {
 			"--require",
 			join(import.meta.dirname, "sdk-compatibility-no-network.cjs"),
 			"--import",
-			resolve(workspace, "node_modules/tsx/dist/loader.mjs"),
+			pathToFileURL(resolve(workspace, "node_modules/tsx/dist/loader.mjs")).href,
 			"--conditions",
 			"source",
 			resolve(workspace, "packages/cli/src/index.ts"),

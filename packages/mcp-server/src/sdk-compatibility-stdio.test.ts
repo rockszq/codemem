@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { pathToFileURL } from "node:url";
 import { connect } from "@codemem/core";
 import { expect, it } from "vitest";
 
@@ -36,7 +37,7 @@ function startFixture() {
 			"--require",
 			join(import.meta.dirname, "sdk-compatibility-no-network.cjs"),
 			"--import",
-			resolve(workspaceRoot, "node_modules/tsx/dist/loader.mjs"),
+			pathToFileURL(resolve(workspaceRoot, "node_modules/tsx/dist/loader.mjs")).href,
 			"--conditions",
 			"source",
 			resolve(workspaceRoot, "packages/cli/src/index.ts"),

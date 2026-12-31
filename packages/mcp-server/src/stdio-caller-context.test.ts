@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -27,7 +28,7 @@ function serverCommand(extraArgs: string[], extraEnv: Record<string, string> = {
 			"--require",
 			join(import.meta.dirname, "sdk-compatibility-no-network.cjs"),
 			"--import",
-			resolve(workspace, "node_modules/tsx/dist/loader.mjs"),
+			pathToFileURL(resolve(workspace, "node_modules/tsx/dist/loader.mjs")).href,
 			"--conditions",
 			"source",
 			resolve(workspace, "packages/cli/src/index.ts"),
