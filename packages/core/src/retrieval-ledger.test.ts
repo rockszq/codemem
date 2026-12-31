@@ -3311,3 +3311,43 @@ describe("retrieval ledger data boundaries", () => {
 		}
 	});
 });
+
+describe("fork superseded_penalty score summaries", () => {
+	let ledgerDb: Database.Database;
+
+	beforeEach(() => {
+		ledgerDb = new Database(":memory:");
+		seed(ledgerDb);
+	});
+
+	afterEach(() => ledgerDb.close());
+
+	it("round-trips superseded_penalty without throwing", () => {
+		const selected = input().exposures[0];
+		if (selected == null) throw new Error("fixture must contain a selected exposure");
+		const original = input({
+			attemptId: attemptId(987654),
+			requestId: "superseded-penalty-roundtrip",
+			exposures: [
+				{
+					...selected,
+					scoreSummary: { combined_score: 1.2, superseded_penalty: 3.0 } as never,
+				},
+			],
+			candidateCount: 1,
+		});
+
+		const first = recordRetrievalAttempt(ledgerDb, original);
+		expect(first.attempt.exposures[0]?.scoreSummary).toEqual({
+			combined_score: 1.2,
+			superseded_penalty: 3,
+		});
+		expect(
+			ledgerDb
+				.prepare("SELECT score_summary_json FROM retrieval_exposures WHERE attempt_id = ?")
+				.pluck()
+				.get(original.attemptId),
+		).toBe('{"combined_score":1.2,"superseded_penalty":3}');
+		expect(recordRetrievalAttempt(ledgerDb, original).inserted).toBe(false);
+	});
+});
