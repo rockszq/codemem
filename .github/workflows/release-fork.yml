@@ -6,14 +6,16 @@
 # the contrib recall-hook bundle and attaches them to a GitHub Release, so
 # other machines can install the patched build without a build toolchain.
 #
-# Trigger: fork tags like v0.51.0-rockszq.1 (see README "install" section).
+# Trigger: fork tags like fork-v0.55.3-rockszq.2. The fork- prefix keeps
+# upstream's Release workflow (on push tags v*) from running on fork tags,
+# where its preflight correctly refuses to publish and leaves a red run.
 
 name: Release (fork distribution)
 
 on:
   push:
     tags:
-      - "v*-rockszq.*"
+      - "fork-v*"
   workflow_dispatch:
     inputs:
       dry_run:
